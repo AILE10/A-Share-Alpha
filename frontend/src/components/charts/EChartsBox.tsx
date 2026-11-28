@@ -1,8 +1,27 @@
 import React, { useEffect, useRef } from 'react';
-import * as echarts from 'echarts';
+import * as echarts from 'echarts/core';
+import { LineChart, BarChart, HeatmapChart } from 'echarts/charts';
+import {
+  TooltipComponent,
+  LegendComponent,
+  GridComponent,
+  VisualMapComponent,
+} from 'echarts/components';
+import { CanvasRenderer } from 'echarts/renderers';
+
+echarts.use([
+  LineChart,
+  BarChart,
+  HeatmapChart,
+  TooltipComponent,
+  LegendComponent,
+  GridComponent,
+  VisualMapComponent,
+  CanvasRenderer,
+]);
 
 interface Props {
-  option: echarts.EChartsOption;
+  option: echarts.EChartsCoreOption | Record<string, any>;
   height?: number | string;
   className?: string;
 }
@@ -17,21 +36,32 @@ export const EChartsBox: React.FC<Props> = ({ option, height = 300, className = 
     const chart = echarts.init(el, undefined, { renderer: 'canvas' });
     chartRef.current = chart;
 
+    let rafId: number | null = null;
     const ro = new ResizeObserver(() => {
-      chart.resize();
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        if (el && el.clientWidth > 0 && !chart.isDisposed()) {
+          chart.resize();
+        }
+      });
     });
     ro.observe(el);
 
     return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       ro.disconnect();
-      chart.dispose();
+      if (!chart.isDisposed()) {
+        chart.dispose();
+      }
       chartRef.current = null;
     };
   }, []);
 
   useEffect(() => {
-    if (chartRef.current) {
-      chartRef.current.setOption(
+    const chart = chartRef.current;
+    if (chart && !chart.isDisposed()) {
+      chart.setOption(
         {
           backgroundColor: 'transparent',
           textStyle: { color: '#94A3B8', fontFamily: 'JetBrains Mono, Inter, sans-serif' },

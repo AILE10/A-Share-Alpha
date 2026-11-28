@@ -6,20 +6,22 @@ import json
 import threading
 import uuid
 from datetime import timedelta
+from typing import Literal
 
 import pandas as pd
 from fastapi import APIRouter
 from pydantic import BaseModel
+from sqlalchemy.orm import load_only
 
 from app.api.ws_manager import ws_manager
-from app.broker.gateway import BrokerGateway
+from app.broker.gateway import get_broker_gateway
 from app.config import get_settings
 from app.core.calendar import today_cn
 from app.core.constants import BENCHMARK_CSI1000, BENCHMARK_CSI300
 from app.core.task_manager import action_task_manager
 from app.data.sync_service import DataSyncService
 from app.db.duckdb_client import get_duckdb
-from app.db.models import BacktestRun
+from app.db.models import BacktestRun, BrokerConfig, PaperAccount
 from app.db.sqlite_client import get_sqlite_db
 from app.factors.service import FactorEngine, to_jsonable
 from app.paper.service import PaperTradingService
@@ -31,7 +33,7 @@ router = APIRouter(tags=["Dashboard & Data"])
 
 
 class SyncRequest(BaseModel):
-    mode: str = "incremental"  # incremental | active_market | sample_60 | top100_snapshot
+    mode: Literal["incremental", "active_market", "sample_60", "top100_snapshot"] = "incremental"
     n_stocks: int = 60
     max_stocks: int | None = None
     min_amount: float = 40_000_000.0
@@ -39,23 +41,81 @@ class SyncRequest(BaseModel):
     workers: int = 4
 
 
+@router.get("/header/status")
+def get_header_status() -> dict:
+    """Ultra-lightweight (<3ms) header status endpoint for AppShell (avoids full dashboard queries on route switches)."""
+    db = get_duckdb()
+    sqlite = get_sqlite_db()
+    reg_df = db.query_df(
+        "SELECT trade_date, regime, target_exposure, style_mode, min_mcap_quantile, "
+        "csi1000_close, csi1000_ma20, csi1000_ma60, csi300_close, breadth_above_ma20 "
+        "FROM market_regime_daily ORDER BY trade_date DESC LIMIT 1"
+    )
+    if not reg_df.empty:
+        r = reg_df.iloc[0]
+        regime = {
+            "trade_date": str(pd.to_datetime(r["trade_date"]).date()),
+            "regime": str(r["regime"]),
+            "target_exposure": float(r["target_exposure"]),
+            "style_mode": str(r["style_mode"]) if ("style_mode" in r.index and pd.notna(r["style_mode"])) else "ALL_CAP",
+            "min_mcap_quantile": float(r["min_mcap_quantile"]) if ("min_mcap_quantile" in r.index and pd.notna(r["min_mcap_quantile"])) else 0.0,
+            "csi1000_close": float(r["csi1000_close"]) if pd.notna(r["csi1000_close"]) else None,
+            "csi1000_ma20": float(r["csi1000_ma20"]) if pd.notna(r["csi1000_ma20"]) else None,
+            "csi1000_ma60": float(r["csi1000_ma60"]) if pd.notna(r["csi1000_ma60"]) else None,
+            "csi300_close": float(r["csi300_close"]) if ("csi300_close" in r.index and pd.notna(r["csi300_close"])) else None,
+            "breadth_above_ma20": float(r["breadth_above_ma20"]) if pd.notna(r["breadth_above_ma20"]) else None,
+            "is_realtime": False,
+        }
+    else:
+        regime = {"trade_date": "", "regime": "UNKNOWN", "target_exposure": 0.0, "style_mode": "ALL_CAP", "min_mcap_quantile": 0.0, "is_realtime": False}
+    rt_snap = get_realtime_regime_service().get_cached(max_age_seconds=900.0)
+    if rt_snap and rt_snap.get("trade_date") and rt_snap["trade_date"] >= (regime.get("trade_date") or ""):
+        regime = {
+            **regime,
+            "trade_date": rt_snap["trade_date"],
+            "quote_time": rt_snap.get("quote_time", ""),
+            "updated_at": rt_snap.get("updated_at", rt_snap["trade_date"]),
+            "is_realtime": bool(rt_snap.get("is_realtime", False)),
+            "regime": rt_snap["regime"],
+            "target_exposure": float(rt_snap["target_exposure"]),
+            "style_mode": str(rt_snap.get("style_mode", "ALL_CAP")),
+            "min_mcap_quantile": float(rt_snap.get("min_mcap_quantile", 0.0)),
+            "csi1000_close": rt_snap.get("csi1000_close", regime.get("csi1000_close")),
+            "csi1000_pct_chg": rt_snap.get("csi1000_pct_chg"),
+            "csi1000_ma20": rt_snap.get("csi1000_ma20", regime.get("csi1000_ma20")),
+            "csi1000_ma60": rt_snap.get("csi1000_ma60", regime.get("csi1000_ma60")),
+            "csi300_close": rt_snap.get("csi300_close", regime.get("csi300_close")),
+            "csi300_pct_chg": rt_snap.get("csi300_pct_chg"),
+            "breadth_above_ma20": rt_snap.get("breadth_above_ma20", regime.get("breadth_above_ma20")),
+            "quoted_count": rt_snap.get("quoted_count"),
+            "advancers": rt_snap.get("advancers"),
+            "decliners": rt_snap.get("decliners"),
+        }
+    with sqlite.session_scope() as session:
+        acct = session.get(PaperAccount, "default_paper")
+        bcfg = session.get(BrokerConfig, 1)
+        fuse_status = str(acct.fuse_status) if acct else "NORMAL"
+        cur_dd = float(acct.current_drawdown) if acct else 0.0
+        broker_mode = str(bcfg.active_mode) if bcfg else "PAPER"
+    stocks_synced = int(db.query_scalar("SELECT COUNT(DISTINCT ts_code) FROM daily_bars") or 0)
+    return to_jsonable({
+        "regime": regime,
+        "broker_mode": broker_mode,
+        "fuse_status": fuse_status,
+        "current_drawdown": cur_dd,
+        "stocks_synced": stocks_synced,
+    })
+
+
 @router.get("/dashboard/summary")
 def get_dashboard_summary() -> dict:
     db = get_duckdb()
     sqlite = get_sqlite_db()
-    gw = BrokerGateway(sqlite)
+    gw = get_broker_gateway(sqlite)
     paper = PaperTradingService(db, sqlite, gw)
 
-    # 1) Market Regime (from DuckDB market_regime_daily or compute on the fly)
+    # 1) Market Regime (strictly fast read-only from DuckDB; never triggers synchronous full-market compute on GET!)
     reg_df = db.query_df("SELECT * FROM market_regime_daily ORDER BY trade_date DESC LIMIT 60")
-    if reg_df.empty:
-        try:
-            f_run = FactorEngine(db).build()
-            r_all = compute_market_regime(f_run.panel)
-            persist_market_regime(r_all, db)
-            reg_df = db.query_df("SELECT * FROM market_regime_daily ORDER BY trade_date DESC LIMIT 60")
-        except Exception:  # noqa: BLE001
-            reg_df = pd.DataFrame()
 
     if not reg_df.empty:
         latest = reg_df.iloc[0]
@@ -160,10 +220,16 @@ def get_dashboard_summary() -> dict:
     if ind_weights:
         max_ind_name, max_ind_w = max(ind_weights.items(), key=lambda kv: kv[1])
 
-    # Fallback curve from latest completed backtest if paper has < 2 days so dashboard chart is always informative
+    # Fallback curve from latest completed backtest (column projection skips multi-MB trades_json!)
     latest_bt_curve = []
     with sqlite.session_scope() as session:
-        bt = session.query(BacktestRun).filter(BacktestRun.status == "DONE").order_by(BacktestRun.created_at.desc()).first()
+        bt = (
+            session.query(BacktestRun)
+            .options(load_only(BacktestRun.id, BacktestRun.equity_curve_json))
+            .filter(BacktestRun.status == "DONE")
+            .order_by(BacktestRun.created_at.desc())
+            .first()
+        )
         if bt is not None:
             latest_bt_curve = json.loads(bt.equity_curve_json or "[]")[-120:]
 
@@ -299,7 +365,12 @@ def get_data_status() -> dict:
         "SELECT s.board, COUNT(DISTINCT b.ts_code) stocks FROM daily_bars b JOIN stock_basic s USING (ts_code) GROUP BY 1"
     ).to_dict("records")
     ckpt_path = get_settings().data_dir / "sync_checkpoint.json"
-    ckpt = json.loads(ckpt_path.read_text(encoding="utf-8")) if ckpt_path.exists() else None
+    ckpt = None
+    if ckpt_path.exists():
+        try:
+            ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            ckpt = None
     cf_ratio = cf_stocks / max(stocks, 1)
     cf_status = "OK" if cf_ratio >= 0.70 else ("PARTIAL_DEGRADED" if cf_ok > 0 else "DEGRADED_MISSING")
     return to_jsonable({
@@ -423,8 +494,10 @@ def trigger_data_sync(req: SyncRequest) -> dict:
                         get_realtime_regime_service().refresh(db=svc.db, broadcast=True)
                     except Exception:  # noqa: BLE001
                         pass
-                    _both("正在更新当日模拟盘净值与基准对账...", 0.96)
-                    PaperTradingService(svc.db, get_sqlite_db()).record_daily_nav()
+                    _both("正在按收盘价重估持仓并更新当日模拟盘净值...", 0.96)
+                    psvc = PaperTradingService(svc.db, get_sqlite_db())
+                    psvc.mark_to_market_eod()
+                    psvc.record_daily_nav()
                     wf.mark_done(
                         "post_market_sync",
                         f"已手动完成收盘同步（更新 {rep.stocks_synced} 股）、因子重算与净值记账",

@@ -56,11 +56,20 @@ def test_paper_t_plus_1_and_unlock_cycle(tmp_path):
         assert r_sell_blocked.status == "REJECTED_RISK"
         assert "T_PLUS_1" in r_sell_blocked.reject_reason
 
-        # Pre-market unlock -> next day sell fills cleanly
+        # Pre-market unlock on the SAME day MUST NOT bypass T+1; next trading day unlocks cleanly
+        from datetime import timedelta
+
+        from app.core.calendar import today_cn
+
         tmp_duck = DuckDBClient(tmp_path / "m3_duck.duckdb")
         try:
             paper_svc = PaperTradingService(duckdb_client=tmp_duck, sqlite_db=sqlite, gateway=gw)
-            unlocked = paper_svc.pre_market_unlock()
+            assert paper_svc.pre_market_unlock(as_of_date=today_cn()) == 0
+            still_blocked = gw.submit_order(req_sell, override_mode="PAPER")
+            assert still_blocked.status == "REJECTED_RISK"
+            assert "T_PLUS_1" in still_blocked.reject_reason
+
+            unlocked = paper_svc.pre_market_unlock(as_of_date=today_cn() + timedelta(days=1))
             assert unlocked == 1
             r_sell_ok = gw.submit_order(req_sell, override_mode="PAPER")
             assert r_sell_ok.status == "FILLED" and r_sell_ok.filled_qty == 100
@@ -281,4 +290,176 @@ def test_daily_workflow_tracker_lifecycle_and_persistence(tmp_path):
         assert "模拟网络超时" in s2["rebalance_1440"]["summary"]
     finally:
         tmp_duck.close()
+        sqlite.close()
+
+
+def test_paper_corporate_actions_split_and_dividend_idempotent(tmp_path):
+    """Phase 1B regression: live PaperTradingService applies CSDC splits & cash dividends idempotently."""
+    from datetime import date
+
+    import pandas as pd
+
+    sqlite = SQLiteDatabase(tmp_path / "ca_test.db", initial_cash=500_000.0)
+    tmp_duck = DuckDBClient(tmp_path / "ca_duck.duckdb")
+    try:
+        gw = BrokerGateway(sqlite)
+        req = OrderRequest(
+            account_id="default_paper",
+            ts_code="600519.SH",
+            name="贵州茅台",
+            sw_l1_name="食品饮料",
+            side="BUY",
+            qty=100,
+            ref_price=100.0,
+            pre_close=100.0,
+            ask1=100.0,
+            bid1=99.9,
+            volume=50_000.0,
+        )
+        r = gw.submit_order(req, override_mode="PAPER")
+        assert r.status == "FILLED"
+        # Unlock position on next day before corporate action
+        paper_svc = PaperTradingService(duckdb_client=tmp_duck, sqlite_db=sqlite, gateway=gw)
+        from datetime import timedelta
+
+        from app.core.calendar import today_cn
+
+        ex_day = today_cn() + timedelta(days=2)
+        paper_svc.pre_market_unlock(as_of_date=today_cn() + timedelta(days=1))
+
+        # Insert 10-for-10 stock split (split_mult=2.0) + ¥2.0/share cash dividend
+        tmp_duck.upsert_df(
+            "corporate_actions",
+            pd.DataFrame(
+                [
+                    {
+                        "ts_code": "600519.SH",
+                        "ex_date": ex_day,
+                        "bonus_ratio": 1.0,
+                        "transfer_ratio": 0.0,
+                        "cash_div": 2.0,
+                        "rights_ratio": 0.0,
+                        "rights_price": 0.0,
+                        "split_mult": 2.0,
+                        "raw_content": "10送10派20元",
+                        "source": "unit_test",
+                    }
+                ]
+            ),
+        )
+        cash_before = gw.paper.get_account_state()["account"]["cash"]
+        applied1 = paper_svc.apply_corporate_actions(as_of_date=ex_day)
+        assert applied1 == 1
+        st = gw.paper.get_account_state()
+        pos = st["positions"][0]
+        assert pos["total_shares"] == 200
+        assert pos["sellable_shares"] == 200
+        assert pos["avg_cost"] < 51.0  # halved post-split & dividend
+        assert st["account"]["cash"] == pytest.approx(cash_before + 200.0, abs=0.05)
+
+        # Second call on same date MUST be a strict no-op (idempotent)
+        applied2 = paper_svc.apply_corporate_actions(as_of_date=ex_day)
+        assert applied2 == 0
+        assert gw.paper.get_account_state()["positions"][0]["total_shares"] == 200
+
+        # Live intraday ex-right detection BEFORE 15:30 EOD sync populates corporate_actions!
+        ex_day_live = ex_day + timedelta(days=5)
+        tmp_duck.upsert_df(
+            "daily_bars",
+            pd.DataFrame(
+                [
+                    {
+                        "ts_code": "600519.SH",
+                        "trade_date": ex_day_live - timedelta(days=1),
+                        "open": 50.0,
+                        "high": 51.0,
+                        "low": 49.0,
+                        "close": 50.0,
+                        "pre_close": 50.0,
+                        "volume": 10000.0,
+                        "amount": 500000.0,
+                    }
+                ]
+            ),
+        )
+        applied_live = paper_svc.apply_corporate_actions(
+            as_of_date=ex_day_live,
+            live_quote_map={"600519.SH": {"last_price": 25.2, "pre_close": 25.0}},
+        )
+        assert applied_live == 1
+        assert gw.paper.get_account_state()["positions"][0]["total_shares"] == 400
+    finally:
+        tmp_duck.close()
+        sqlite.close()
+
+
+def test_national_holiday_calendar_detection(tmp_path):
+    """Phase 1B regression: absent weekday inside synced trade_calendar range is a national holiday."""
+    from datetime import date
+
+    import pandas as pd
+
+    from app.core.calendar import is_market_open_on
+
+    tmp_duck = DuckDBClient(tmp_path / "cal_duck.duckdb")
+    try:
+        tmp_duck.upsert_df(
+            "trade_calendar",
+            pd.DataFrame(
+                [
+                    {"trade_date": date(2025, 9, 30), "is_open": True, "prev_trade_date": date(2025, 9, 29), "next_trade_date": date(2025, 10, 9)},
+                    {"trade_date": date(2025, 10, 9), "is_open": True, "prev_trade_date": date(2025, 9, 30), "next_trade_date": date(2025, 10, 10)},
+                ]
+            ),
+        )
+        assert is_market_open_on(tmp_duck, date(2025, 9, 30)) is True
+        assert is_market_open_on(tmp_duck, date(2025, 10, 1)) is False  # National Day Wednesday!
+        assert is_market_open_on(tmp_duck, date(2025, 10, 9)) is True
+        assert is_market_open_on(tmp_duck, date(2025, 10, 11)) is False  # Saturday
+    finally:
+        tmp_duck.close()
+
+
+def test_suspended_stock_rejected_and_st_5pct_limit(tmp_path):
+    """Phase 1A/1B regression: suspended stocks (volume=0) and ST 5% limit-up must be blocked."""
+    sqlite = SQLiteDatabase(tmp_path / "susp_st.db", initial_cash=500_000.0)
+    try:
+        gw = BrokerGateway(sqlite)
+        r_susp = gw.submit_order(
+            OrderRequest(
+                account_id="default_paper",
+                ts_code="000001.SZ",
+                name="平安银行",
+                sw_l1_name="银行",
+                side="BUY",
+                qty=100,
+                ref_price=10.0,
+                pre_close=10.0,
+                volume=0.0,
+                is_suspended=True,
+            ),
+            override_mode="PAPER",
+        )
+        assert r_susp.status in ("REJECTED_RISK", "REJECTED_LIMIT")
+        assert "SUSPENDED" in r_susp.reject_reason or "停牌" in r_susp.reject_reason
+
+        r_st = gw.submit_order(
+            OrderRequest(
+                account_id="default_paper",
+                ts_code="600001.SH",
+                name="*ST测试",
+                sw_l1_name="综合",
+                side="BUY",
+                qty=100,
+                ref_price=10.50,
+                pre_close=10.00,
+                ask1=10.50,
+                volume=10_000.0,
+                is_st=True,
+            ),
+            override_mode="PAPER",
+        )
+        assert r_st.status == "REJECTED_LIMIT"
+        assert "涨停" in r_st.reject_reason or "LIMIT_UP" in r_st.reject_reason
+    finally:
         sqlite.close()

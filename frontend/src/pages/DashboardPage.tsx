@@ -50,7 +50,9 @@ export const DashboardPage: React.FC = () => {
       }
     },
     onError: (task, errMsg) => {
-      message.error(`「${task.title}」失败: ${errMsg}`);
+      if (task.kind !== 'regime_refresh') {
+        message.error(`「${task.title}」失败: ${errMsg}`);
+      }
     },
   });
 
@@ -80,6 +82,28 @@ export const DashboardPage: React.FC = () => {
             ...(prev.regime || {}),
             ...p,
             history: hist.slice(-60),
+          },
+        };
+      });
+    } else if (evt.channel === 'paper_nav' && evt.payload) {
+      setData((prev: any) => {
+        if (!prev) return prev;
+        const p = evt.payload;
+        return {
+          ...prev,
+          account: {
+            ...(prev.account || {}),
+            ...(p.total_equity !== undefined ? { total_equity: p.total_equity } : {}),
+            ...(p.cash !== undefined ? { cash: p.cash } : {}),
+            ...(p.market_value !== undefined ? { market_value: p.market_value } : {}),
+            ...(p.total_return !== undefined ? { total_return: p.total_return } : {}),
+            ...(p.current_drawdown !== undefined ? { current_drawdown: p.current_drawdown } : {}),
+            ...(p.fuse_status !== undefined ? { fuse_status: p.fuse_status } : {}),
+          },
+          risk_watermarks: {
+            ...(prev.risk_watermarks || {}),
+            ...(p.current_drawdown !== undefined ? { current_drawdown: p.current_drawdown } : {}),
+            ...(p.fuse_status !== undefined ? { fuse_status: p.fuse_status } : {}),
           },
         };
       });
@@ -162,7 +186,7 @@ export const DashboardPage: React.FC = () => {
         },
       ],
     };
-  }, [data]);
+  }, [data?.paper_nav_curve, data?.backtest_reference_curve]);
 
   const regimeOption = useMemo(() => {
     const hist = data?.regime?.history || [];
@@ -188,11 +212,11 @@ export const DashboardPage: React.FC = () => {
           type: 'bar' as const,
           yAxisIndex: 1,
           itemStyle: { color: 'rgba(245,158,11,0.35)' },
-          data: hist.map((x: any) => Number((x.breadth * 100).toFixed(1))),
+          data: hist.map((x: any) => Number((((x.breadth ?? 0) as number) * 100).toFixed(1))),
         },
       ],
     };
-  }, [data]);
+  }, [data?.regime?.history]);
 
   if (loading) {
     return (
@@ -288,7 +312,7 @@ export const DashboardPage: React.FC = () => {
           <h1 className="text-xl font-bold text-slate-100 m-0">策略总览与大盘状态仪表盘</h1>
           <div className="text-xs text-slate-400 mt-0.5 flex flex-wrap items-center gap-2">
             <span>
-              默认策略（Champion V3）：20 因子增强 + Huber 10日 6-Seed Bagging + N=15 等权 + 双态锚定 + 前30%大盘护盘救援 + N75高位防追高 + 11%/12%回撤风控 · DuckDB 完整日线 {dataStatus?.stocks_synced ?? 0} 只真股 ({dataStatus?.date_range?.[0]} ~ {dataStatus?.date_range?.[1]})
+              默认策略（Champion V5-P10 进取满攻）：42 因子异构多周期 (LGB 10/20/40d + Ridge) + 4 批 20 日错峰净额轮动 + 高波 25% 赌场过滤 + Score×逆波动率 + G5 熊市 30% 底仓 / L3 大盘救生艇 · DuckDB 完整日线 {dataStatus?.stocks_synced ?? 0} 只真股 ({dataStatus?.date_range?.[0]} ~ {dataStatus?.date_range?.[1]})
             </span>
             {dataStatus?.partial_trailing_date && (
               <Tag color="warning" className="m-0 text-[11px]">
@@ -382,7 +406,7 @@ export const DashboardPage: React.FC = () => {
             <div className="flex items-center gap-1">
               {reg.style_mode === 'LARGE_CAP_RESCUE' && (
                 <Tag color="purple" className="m-0 text-[10px] leading-4 px-1.5">
-                  二八分化·切大中盘
+                  二八分化·L3大盘救生艇
                 </Tag>
               )}
               <Tag color={reg.is_realtime ? 'processing' : 'default'} className="m-0 text-[10px] leading-4 px-1.5">

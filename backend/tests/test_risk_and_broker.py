@@ -125,3 +125,93 @@ class TestAssistedAndQMTAdapters:
             assert res.extra["xtquant_payload"]["stock_code"] == "000001.SZ"
         finally:
             sqlite.close()
+
+
+class TestPhase1HardeningRegressions:
+    def test_shared_gateway_persists_rate_limit_and_pending_buys_count_in_caps(self, tmp_path):
+        """Phase 1A: singleton gateway retains per-minute rate limits & PENDING_CONFIRM counts toward caps."""
+        from app.broker.gateway import get_broker_gateway, reset_broker_gateways
+
+        sqlite = SQLiteDatabase(tmp_path / "shared_gw.db", initial_cash=1_000_000.0)
+        try:
+            gw1 = get_broker_gateway(sqlite)
+            gw2 = get_broker_gateway(sqlite)
+            assert gw1 is gw2
+            gw1.update_config({"active_mode": "ASSISTED"})
+            gw1.risk.update_config({"max_orders_per_min": 5})
+
+            # Stage 100k BUY in 000001.SZ (10% of 1M) -> PENDING_CONFIRM
+            r1 = gw1.submit_order(_make_req(ts_code="000001.SZ", qty=10_000, ref_price=10.0))
+            assert r1.status == "PENDING_CONFIRM"
+
+            # Second BUY of 50k in SAME stock via gw2 would push total to 15% > 12% cap -> MUST REJECT!
+            r2 = gw2.submit_order(_make_req(ts_code="000001.SZ", qty=5_000, ref_price=10.0))
+            assert r2.status == "REJECTED_RISK"
+            assert "SINGLE_STOCK_CAP" in r2.reject_reason
+        finally:
+            reset_broker_gateways()
+            sqlite.close()
+
+    def test_fuse_manual_reset_rebases_peak_and_sticks(self, tmp_path):
+        """Phase 1A: fuse reset rebases peak_equity & sets fuse_reset_date so _recompute ignores pre-reset NAV peaks."""
+        from datetime import timedelta
+
+        from app.core.calendar import today_cn
+        from app.db.models import PaperNavDaily
+
+        sqlite = SQLiteDatabase(tmp_path / "fuse_reset.db", initial_cash=500_000.0)
+        try:
+            today = today_cn()
+            with sqlite.session_scope() as s:
+                # Historical high equity BEFORE fuse reset
+                s.add(
+                    PaperNavDaily(
+                        account_id="default_paper",
+                        trade_date=today - timedelta(days=5),
+                        total_equity=500_000.0,
+                        cash=500_000.0,
+                        market_value=0.0,
+                        daily_return=0.0,
+                        cum_return=0.0,
+                        drawdown=0.0,
+                    )
+                )
+                acct = s.get(PaperAccount, "default_paper")
+                acct.peak_equity = 500_000.0
+                acct.cash = 420_000.0
+                acct.total_equity = 420_000.0
+                acct.current_drawdown = -0.16
+                acct.fuse_status = "HALTED"
+                # Perform same rebase as POST /risk/fuse-reset
+                acct.peak_equity = acct.total_equity
+                acct.current_drawdown = 0.0
+                acct.fuse_status = "NORMAL"
+                acct.fuse_reset_date = str(today)
+
+            gw = BrokerGateway(sqlite)
+            with sqlite.session_scope() as s:
+                acct = s.get(PaperAccount, "default_paper")
+                gw.paper._recompute_account_equity(s, acct)
+            st = gw.paper.get_account_state()["account"]
+            assert st["fuse_status"] == "NORMAL"
+            assert st["peak_equity"] == pytest.approx(420_000.0)
+            assert st["current_drawdown"] == pytest.approx(0.0)
+        finally:
+            sqlite.close()
+
+    def test_cancel_order_routes_through_risk_middleware_and_audits(self, tmp_path):
+        """Re-review P0 regression: BrokerGateway.cancel_order() runs through RiskMiddleware.validate_and_cancel cleanly."""
+        sqlite = SQLiteDatabase(tmp_path / "cancel_risk.db", initial_cash=1_000_000.0)
+        try:
+            gw = BrokerGateway(sqlite)
+            gw.update_config({"active_mode": "ASSISTED"})
+            receipt = gw.submit_order(_make_req(ts_code="600519.SH", qty=100, ref_price=100.0))
+            assert receipt.status == "PENDING_CONFIRM"
+            res = gw.cancel_order(receipt.order_id, override_mode="ASSISTED")
+            assert res["ok"] is True
+            assert res["status"] == "CANCELLED"
+            assert len(gw.assisted.list_pending()) == 0
+            logs = gw.risk.get_audit_logs()
+            assert any(l["rule_name"] == "ORDER_CANCEL" and l["ts_code"] == "600519.SH" for l in logs)
+        finally:
+            sqlite.close()

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Button, Progress, Spin, Tag, message } from 'antd';
+import { Button, Empty, Progress, Spin, Tag, message } from 'antd';
 import { SyncOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { api, fmtNum } from '../services/api';
 import { SignalRecommendationItem } from '../types/quant';
@@ -7,6 +7,9 @@ import { KLineChart } from '../components/charts/KLineChart';
 import { useAlphaWebSocket } from '../services/ws';
 import { useAsyncTask } from '../hooks/useAsyncTask';
 import { TaskProgressBanner } from '../components/common/TaskProgressBanner';
+
+const safeFixed = (v: number | null | undefined, digits: number): string =>
+  typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : '-';
 
 const ACTION_TAG: Record<string, { color: string; text: string }> = {
   BUY: { color: 'error', text: '建议买入' },
@@ -29,7 +32,10 @@ export const SignalInspectorPage: React.FC = () => {
       const items: SignalRecommendationItem[] = res.items || [];
       setSignals(items);
       setMeta({ regime: res.regime, model_version_id: res.model_version_id });
-      if (items.length && !items.some((x) => x.ts_code === selectedCode)) {
+      if (!items.length) {
+        setSelectedCode('');
+        setKline(null);
+      } else if (!items.some((x) => x.ts_code === selectedCode)) {
         setSelectedCode(items[0].ts_code);
       }
     } catch (e: any) {
@@ -61,6 +67,8 @@ export const SignalInspectorPage: React.FC = () => {
   useAlphaWebSocket((evt) => {
     if (evt.channel === 'market_regime' && evt.payload?.regime) {
       setMeta((prev) => ({ ...prev, regime: { ...(prev.regime || {}), ...evt.payload } }));
+    } else if (evt.channel === 'recommendations') {
+      void loadSignals();
     }
   });
 
@@ -70,12 +78,22 @@ export const SignalInspectorPage: React.FC = () => {
 
   useEffect(() => {
     if (!selectedCode) return;
+    let cancelled = false;
     setKlineLoading(true);
     api
       .getStockKLine(selectedCode, 160)
-      .then(setKline)
-      .catch(() => setKline(null))
-      .finally(() => setKlineLoading(false));
+      .then((res) => {
+        if (!cancelled) setKline(res);
+      })
+      .catch(() => {
+        if (!cancelled) setKline(null);
+      })
+      .finally(() => {
+        if (!cancelled) setKlineLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedCode]);
 
   const handleRefresh = async () => {
@@ -92,17 +110,28 @@ export const SignalInspectorPage: React.FC = () => {
     if (!selectedSignal || selectedSignal.action === 'HOLD') return;
     setOrdering(true);
     try {
-      const accState = await api.getPaperAccount();
+      const [accState, riskCfg] = await Promise.all([api.getPaperAccount(), api.getRiskConfig()]);
+      const existingPos = (accState?.positions || []).find((p: any) => p.ts_code === selectedSignal.ts_code);
       let qty = 100;
       if (selectedSignal.action === 'BUY') {
-        const equity = Number(accState?.account?.total_equity || 300_000);
-        // Respect single-stock 12% RiskMiddleware cap (use suggested_weight capped safely at 11.5%)
-        const targetWeight = Math.min(0.115, Math.max(0.02, Number(selectedSignal.suggested_weight || 0.08)));
-        const targetAmt = equity * targetWeight;
-        qty = Math.max(100, Math.floor(targetAmt / Math.max(selectedSignal.ref_price, 0.01) / 100) * 100);
+        const equity = Number(accState?.account?.total_equity || 500_000);
+        const maxSingle = Math.max(0.02, Number(riskCfg?.max_single_weight || 0.12) - 0.005);
+        const targetWeight = Math.min(maxSingle, Math.max(0.02, Number(selectedSignal.suggested_weight || 0.08)));
+        const existingMv = Number(existingPos?.market_value || 0);
+        const remainAmt = equity * targetWeight - existingMv;
+        if (remainAmt < selectedSignal.ref_price * 100) {
+          message.warning(
+            `当前已持有 ${selectedSignal.ts_code} 市值 ¥${fmtNum(existingMv)}，剩余单票风控额度不足 100 股`
+          );
+          return;
+        }
+        qty = Math.floor(remainAmt / Math.max(selectedSignal.ref_price, 0.01) / 100) * 100;
+        if (qty < 100) {
+          message.warning(`参考价 ¥${fmtNum(selectedSignal.ref_price)} 超过目标仓位预算，不足 1 手 (100 股)`);
+          return;
+        }
       } else {
-        const pos = (accState?.positions || []).find((p: any) => p.ts_code === selectedSignal.ts_code);
-        const sellable = Number(pos?.sellable_shares || 0);
+        const sellable = Number(existingPos?.sellable_shares || 0);
         if (sellable < 100) {
           message.warning(`当前账户暂无 ${selectedSignal.ts_code} 可卖股数（或受 T+1 限制无法当日卖出）`);
           return;
@@ -120,6 +149,14 @@ export const SignalInspectorPage: React.FC = () => {
         message.warning(`下单被拦截: ${receipt.reject_reason}`);
       } else {
         message.success(`委托提交成功 [${receipt.broker_mode}] ${qty} 股 · 状态: ${receipt.status} (${receipt.order_id})`);
+        // Refresh K-line markers so newly executed fills appear on chart immediately
+        const orderedCode = selectedSignal.ts_code;
+        api
+          .getStockKLine(orderedCode, 160)
+          .then((res) => {
+            if (orderedCode === selectedCode) setKline(res);
+          })
+          .catch(() => {});
       }
     } catch (e: any) {
       message.error(e?.response?.data?.detail || '下单失败');
@@ -189,13 +226,21 @@ export const SignalInspectorPage: React.FC = () => {
                 <div className="flex items-center justify-between mt-1.5 text-xs text-slate-400">
                   <span className="num">{s.ts_code} · {s.sw_l1_name}</span>
                   <span className="num text-slate-200">
-                    ¥{fmtNum(s.ref_price)} · <b className="text-sky-400">{(s.suggested_weight * 100).toFixed(1)}%</b>
+                    ¥{fmtNum(s.ref_price)} · <b className="text-sky-400">{safeFixed((s.suggested_weight ?? 0) * 100, 1)}%</b>
                   </span>
                 </div>
               </div>
             );
           })}
-          {!signals.length && <div className="text-slate-500 text-xs text-center py-8">暂无推荐信号</div>}
+          {!signals.length && (
+            <div className="py-8">
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无推荐信号">
+                <Button size="small" type="primary" loading={signalTask.isRunning} onClick={handleRefresh}>
+                  立即生成实时推荐
+                </Button>
+              </Empty>
+            </div>
+          )}
         </div>
 
         {/* Center: TradingView Lightweight Charts K-Line */}
@@ -219,7 +264,7 @@ export const SignalInspectorPage: React.FC = () => {
           ) : kline?.candles?.length ? (
             <KLineChart
               candles={kline.candles}
-              markers={kline.markers || []}
+              markers={kline.markers}
               stopLossPrice={selectedSignal?.stop_loss_price}
               takeProfitPrice={selectedSignal?.take_profit_price}
               refPrice={selectedSignal?.ref_price}
@@ -251,11 +296,11 @@ export const SignalInspectorPage: React.FC = () => {
                 <div className="p-2.5 rounded bg-[#0F1624] border border-slate-800">
                   <div className="text-[11px] text-slate-400">建议目标仓位</div>
                   <div className="num text-lg font-bold text-sky-400">
-                    {(selectedSignal.suggested_weight * 100).toFixed(2)}%
+                    {safeFixed((selectedSignal.suggested_weight ?? 0) * 100, 2)}%
                   </div>
                 </div>
                 <div className="p-2.5 rounded bg-[#0F1624] border border-slate-800">
-                  <div className="text-[11px] text-slate-400">参考止损价 (8%/2.5ATR)</div>
+                  <div className="text-[11px] text-slate-400">参考止损价 (硬/ATR止损)</div>
                   <div className="num text-base font-bold text-emerald-400">¥{fmtNum(selectedSignal.stop_loss_price)}</div>
                 </div>
                 <div className="p-2.5 rounded bg-[#0F1624] border border-slate-800">
@@ -268,21 +313,22 @@ export const SignalInspectorPage: React.FC = () => {
 
               {/* Top 3 Contributing Factors */}
               <div className="space-y-2">
-                <div className="text-xs font-semibold text-slate-300">Top 3 贡献因子 (LightGBM TreeSHAP)</div>
+                <div className="text-xs font-semibold text-slate-300">Top 3 贡献因子 (精确可加 SHAP)</div>
                 {(selectedSignal.top_factors || []).map((f) => {
-                  const pos = f.shap >= 0;
-                  const barPct = Math.min(100, Math.round(Math.abs(f.shap) * 180));
+                  const shapNum = Number.isFinite(f.shap) ? f.shap : 0;
+                  const pos = shapNum >= 0;
+                  const barPct = Math.min(100, Math.round(Math.abs(shapNum) * 180));
                   return (
                     <div key={f.name} className="p-2.5 rounded bg-[#0F1624] border border-slate-800 space-y-1">
                       <div className="flex justify-between text-xs">
                         <span className="font-medium text-slate-200">{f.label}</span>
                         <span className={`num font-semibold ${pos ? 'text-rose-400' : 'text-emerald-400'}`}>
-                          SHAP {f.shap >= 0 ? '+' : ''}{f.shap.toFixed(4)}
+                          SHAP {shapNum >= 0 ? '+' : ''}{safeFixed(shapNum, 4)}
                         </span>
                       </div>
                       <div className="flex justify-between text-[11px] text-slate-400 num">
-                        <span>原始值: {f.raw_value !== null ? f.raw_value.toFixed(4) : '-'}</span>
-                        <span>Z-Score: {f.std_value !== null ? f.std_value.toFixed(2) : '-'}</span>
+                        <span>原始值: {safeFixed(f.raw_value, 4)}</span>
+                        <span>Z-Score: {safeFixed(f.std_value, 2)}</span>
                       </div>
                       <div className="w-full h-1.5 bg-slate-800 rounded overflow-hidden">
                         <div

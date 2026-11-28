@@ -148,6 +148,7 @@ class AKShareProvider(DataProvider):
         self._em_his_cooldown_until: float = 0.0
         self._tx_client = None
         self._tx_lock = threading.Lock()
+        self._throttle_lock = threading.Lock()
 
     def _get_tx_client(self):
         if self._tx_client is None:
@@ -365,23 +366,28 @@ class AKShareProvider(DataProvider):
         return out
 
     def _throttle(self) -> None:
-        elapsed = time.monotonic() - self._last_call
-        if elapsed < self.request_interval:
-            time.sleep(self.request_interval - elapsed)
-        self._last_call = time.monotonic()
+        with self._throttle_lock:
+            elapsed = time.monotonic() - self._last_call
+            if elapsed < self.request_interval:
+                time.sleep(self.request_interval - elapsed)
+            self._last_call = time.monotonic()
 
     def _em_available(self) -> bool:
-        return time.monotonic() >= self._em_cooldown_until
+        with self._throttle_lock:
+            return time.monotonic() >= self._em_cooldown_until
 
     def _em_his_available(self) -> bool:
-        return time.monotonic() >= self._em_his_cooldown_until
+        with self._throttle_lock:
+            return time.monotonic() >= self._em_his_cooldown_until
 
     def _trip_em_cooldown(self, seconds: float = 300.0) -> None:
-        self._em_cooldown_until = time.monotonic() + seconds
+        with self._throttle_lock:
+            self._em_cooldown_until = time.monotonic() + seconds
         logger.warning("Eastmoney push2 rate-limited; cooling down %.0fs and using AKShare Tencent/Sina/THS endpoints", seconds)
 
     def _trip_em_his_cooldown(self, seconds: float = 300.0) -> None:
-        self._em_his_cooldown_until = time.monotonic() + seconds
+        with self._throttle_lock:
+            self._em_his_cooldown_until = time.monotonic() + seconds
         logger.warning("Eastmoney push2his rate-limited; cooling down %.0fs and falling back to THS bulk capital flow", seconds)
 
     # ------------------------------------------------------------------ listing
@@ -810,49 +816,50 @@ class AKShareProvider(DataProvider):
         prefixes = [ts_code_to_ak_prefix(c) for c in ts_codes]
         chunks = [prefixes[i : i + 60] for i in range(0, len(prefixes), 60)]
 
+        client = self._get_tx_client()
+
         def _fetch_chunk(chunk: list[str]) -> list[dict]:
             out: list[dict] = []
-            with httpx.Client(timeout=12.0) as client:
-                resp = client.get(f"https://qt.gtimg.cn/q={','.join(chunk)}")
-                resp.raise_for_status()
-                text = resp.content.decode("gbk", errors="ignore")
-                for line in text.strip().splitlines():
-                    if '="' not in line:
-                        continue
-                    lhs, rhs = line.split('="', 1)
-                    code_pref = lhs.split("v_")[-1].strip()
-                    parts = rhs.rstrip('";').split("~")
-                    if len(parts) < 46:
-                        continue
+            resp = client.get(f"https://qt.gtimg.cn/q={','.join(chunk)}")
+            resp.raise_for_status()
+            text = resp.content.decode("gbk", errors="ignore")
+            for line in text.strip().splitlines():
+                if '="' not in line:
+                    continue
+                lhs, rhs = line.split('="', 1)
+                code_pref = lhs.split("v_")[-1].strip()
+                parts = rhs.rstrip('";').split("~")
+                if len(parts) < 46:
+                    continue
 
-                    def _f(idx: int) -> float:
-                        try:
-                            return float(parts[idx]) if parts[idx] not in ("", "-") else np.nan
-                        except (ValueError, IndexError):
-                            return np.nan
+                def _f(idx: int) -> float:
+                    try:
+                        return float(parts[idx]) if parts[idx] not in ("", "-") else np.nan
+                    except (ValueError, IndexError):
+                        return np.nan
 
-                    last_p = _f(3)
-                    bid1 = _f(9)
-                    ask1 = _f(19)
-                    out.append({
-                        "ts_code": normalize_ts_code(code_pref),
-                        "name": parts[1],
-                        "last_price": last_p,
-                        "pre_close": _f(4),
-                        "open": _f(5),
-                        "high": _f(33),
-                        "low": _f(34),
-                        "volume": _f(6) * 100.0,         # 手 -> 股
-                        "amount": _f(37) * 10000.0,      # 万元 -> 元
-                        "bid1": bid1 if pd.notna(bid1) and bid1 > 0 else last_p,
-                        "ask1": ask1 if pd.notna(ask1) and ask1 > 0 else last_p,
-                        "pct_chg": _f(32),
-                        "turnover_rate": _f(38),
-                        "pe_ttm": _f(39),
-                        "pb": _f(46) if len(parts) > 46 else np.nan,
-                        "total_mv": _f(45) * 1e8,        # 亿元 -> 元
-                        "circ_mv": _f(44) * 1e8,
-                    })
+                last_p = _f(3)
+                bid1 = _f(9)
+                ask1 = _f(19)
+                out.append({
+                    "ts_code": normalize_ts_code(code_pref),
+                    "name": parts[1],
+                    "last_price": last_p,
+                    "pre_close": _f(4),
+                    "open": _f(5),
+                    "high": _f(33),
+                    "low": _f(34),
+                    "volume": _f(6) * 100.0,         # 手 -> 股
+                    "amount": _f(37) * 10000.0,      # 万元 -> 元
+                    "bid1": bid1 if pd.notna(bid1) and bid1 > 0 else last_p,
+                    "ask1": ask1 if pd.notna(ask1) and ask1 > 0 else last_p,
+                    "pct_chg": _f(32),
+                    "turnover_rate": _f(38),
+                    "pe_ttm": _f(39),
+                    "pb": _f(46) if len(parts) > 46 else np.nan,
+                    "total_mv": _f(45) * 1e8,        # 亿元 -> 元
+                    "circ_mv": _f(44) * 1e8,
+                })
             return out
 
         rows: list[dict] = []

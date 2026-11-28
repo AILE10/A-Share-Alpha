@@ -20,9 +20,19 @@ class Settings(BaseSettings):
     )
 
     app_env: str = "development"
-    app_host: str = "0.0.0.0"
+    app_host: str = "127.0.0.1"
     app_port: int = 8000
     log_level: str = "INFO"
+    cors_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:4173",
+            "http://127.0.0.1:4173",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ]
+    )
 
     data_dir: Path = Field(default_factory=lambda: PROJECT_ROOT / "data")
     duckdb_path: Path | None = None

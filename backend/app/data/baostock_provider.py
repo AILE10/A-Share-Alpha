@@ -32,6 +32,8 @@ from app.core.exceptions import DataProviderError
 logger = get_logger(__name__)
 
 _BS_LOCK = threading.RLock()
+_BS_LOGGED_IN = False
+_BS_REF_COUNT = 0
 
 
 def _bs():
@@ -78,34 +80,44 @@ class BaostockProvider(DataProvider):
             return False
 
     def login(self) -> None:
+        global _BS_LOGGED_IN
         import concurrent.futures
         import time
 
         with _BS_LOCK:
-            if self._logged_in:
+            if _BS_LOGGED_IN:
+                self._logged_in = True
                 return
             if not self._probe_server():
                 raise DataProviderError("baostock server unreachable (fast fail)")
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            try:
                 fut = ex.submit(_bs().login)
                 try:
                     lg = fut.result(timeout=self._connect_timeout + 4.0)
                 except concurrent.futures.TimeoutError as exc:
                     self._disabled_until = time.monotonic() + 180.0
                     raise DataProviderError("baostock login timed out (fast fail)") from exc
+            finally:
+                # Never wait=True on a timed-out login thread (prevents holding _BS_LOCK indefinitely!)
+                ex.shutdown(wait=False, cancel_futures=True)
             if lg.error_code != "0":
                 raise DataProviderError(f"baostock login failed: {lg.error_msg}")
+            _BS_LOGGED_IN = True
             self._logged_in = True
 
     def logout(self) -> None:
+        global _BS_LOGGED_IN
         with _BS_LOCK:
-            if self._logged_in:
+            self._logged_in = False
+            if _BS_LOGGED_IN:
                 try:
                     _bs().logout()
                 finally:
-                    self._logged_in = False
+                    _BS_LOGGED_IN = False
 
     def _query(self, fn_name: str, *args, **kwargs) -> pd.DataFrame:
+        global _BS_LOGGED_IN
         with _BS_LOCK:
             self.login()
             fn = getattr(_bs(), fn_name)
@@ -115,6 +127,7 @@ class BaostockProvider(DataProvider):
             except DataProviderError as exc:
                 # session may have expired -> relogin once
                 if "login" in str(exc).lower() or "10001001" in str(exc):
+                    _BS_LOGGED_IN = False
                     self._logged_in = False
                     self.login()
                     return _rs_to_df(fn(*args, **kwargs))

@@ -40,9 +40,10 @@ export const AppShell: React.FC<Props> = ({ children }) => {
   const navigate = useNavigate();
   const location = useLocation();
   const [collapsed, setCollapsed] = useState(false);
-  const [regime, setRegime] = useState<string>('NEUTRAL');
-  const [targetExp, setTargetExp] = useState<number>(0.55);
+  const [regime, setRegime] = useState<string>('UNKNOWN');
+  const [targetExp, setTargetExp] = useState<number>(0);
   const [regimeDetail, setRegimeDetail] = useState<any>(null);
+  const [stocksSynced, setStocksSynced] = useState<number | null>(null);
   const [brokerMode, setBrokerMode] = useState<string>('PAPER');
   const [fuseStatus, setFuseStatus] = useState<string>('NORMAL');
   const [stagedOrder, setStagedOrder] = useState<any | null>(null);
@@ -75,6 +76,9 @@ export const AppShell: React.FC<Props> = ({ children }) => {
     if (evt.channel === 'paper_nav' && evt.payload?.fuse_status) {
       setFuseStatus(evt.payload.fuse_status);
     }
+    if (evt.channel === 'broker_config' && evt.payload?.active_mode) {
+      setBrokerMode(evt.payload.active_mode);
+    }
     if (evt.channel === 'assisted_order' && evt.payload?.order_id) {
       setStagedOrder(evt.payload);
       form.setFieldsValue({
@@ -89,16 +93,17 @@ export const AppShell: React.FC<Props> = ({ children }) => {
 
   useEffect(() => {
     api
-      .getDashboardSummary()
+      .getHeaderStatus()
       .then((d) => {
         if (d.regime?.regime) setRegime(d.regime.regime);
         if (d.regime?.target_exposure !== undefined) setTargetExp(d.regime.target_exposure);
         if (d.regime) setRegimeDetail(d.regime);
         if (d.broker_mode) setBrokerMode(d.broker_mode);
-        if (d.risk_watermarks?.fuse_status) setFuseStatus(d.risk_watermarks.fuse_status);
+        if (d.fuse_status) setFuseStatus(d.fuse_status);
+        if (typeof d.stocks_synced === 'number') setStocksSynced(d.stocks_synced);
       })
       .catch(() => {});
-  }, [location.pathname]);
+  }, []);
 
   const handleRefreshRegime = async () => {
     if (regimeTask.isRunning) return;
@@ -200,7 +205,9 @@ export const AppShell: React.FC<Props> = ({ children }) => {
                             ? ` (${regimeDetail.csi300_pct_chg >= 0 ? '+' : ''}${Number(regimeDetail.csi300_pct_chg).toFixed(2)}%)`
                             : ''}
                           {' · '}
-                          {regimeDetail.style_mode === 'LARGE_CAP_RESCUE' ? '二八分化 → 切前30%大盘核心' : '全市场选股'}
+                          {regimeDetail.style_mode === 'LARGE_CAP_RESCUE'
+                            ? `二八分化 → 切前${Math.round((1 - Number(regimeDetail.min_mcap_quantile ?? 0.75)) * 100)}%大盘核心`
+                            : '全市场选股'}
                         </div>
                       )}
                       <div>
@@ -230,7 +237,9 @@ export const AppShell: React.FC<Props> = ({ children }) => {
                       : ''}
                 </Tag>
               </Tooltip>
-              <Tooltip title="立即拉取全市场 4,100+ 股实时行情刷新大盘状态 (~2秒)">
+              <Tooltip
+                title={`立即拉取全市场 ${stocksSynced ? `${stocksSynced.toLocaleString('zh-CN')} 股` : '活跃 A 股'}实时行情刷新大盘状态 (~2秒)`}
+              >
                 <Button
                   type="text"
                   size="small"

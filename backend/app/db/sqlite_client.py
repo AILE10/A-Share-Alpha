@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -23,6 +23,7 @@ def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
     cursor.execute("PRAGMA journal_mode=WAL;")
     cursor.execute("PRAGMA synchronous=NORMAL;")
     cursor.execute("PRAGMA foreign_keys=ON;")
+    cursor.execute("PRAGMA busy_timeout=15000;")
     cursor.close()
 
 
@@ -51,7 +52,31 @@ class SQLiteDatabase:
         from app.db import models  # noqa: F401
 
         Base.metadata.create_all(bind=self.engine)
+        self._ensure_migrations()
         self._ensure_defaults()
+
+    def _ensure_migrations(self) -> None:
+        """Idempotently add newly introduced columns & composite indexes to existing SQLite DBs."""
+        col_specs = [
+            ("paper_accounts", "fuse_reset_date", "VARCHAR(16) DEFAULT ''"),
+            ("paper_accounts", "fuse_state_json", "TEXT DEFAULT ''"),
+            ("paper_positions", "locked_today_shares", "INTEGER DEFAULT 0"),
+            ("paper_positions", "locked_date", "VARCHAR(16) DEFAULT ''"),
+            ("paper_positions", "last_ca_date", "VARCHAR(16) DEFAULT ''"),
+            ("paper_orders", "external_order_id", "VARCHAR(64) DEFAULT ''"),
+        ]
+        idx_specs = [
+            "CREATE INDEX IF NOT EXISTS ix_paper_orders_acct_created ON paper_orders (account_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_paper_orders_acct_status ON paper_orders (account_id, status)",
+            "CREATE INDEX IF NOT EXISTS ix_signals_status_rank ON signal_recommendations (status, composite_rank)",
+        ]
+        with self.engine.begin() as conn:
+            for tbl, col, ddl in col_specs:
+                existing = {row[1] for row in conn.execute(text(f"PRAGMA table_info({tbl})")).fetchall()}
+                if col not in existing:
+                    conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}"))
+            for idx_sql in idx_specs:
+                conn.execute(text(idx_sql))
 
     def _ensure_defaults(self) -> None:
         from app.db.models import BrokerConfig, PaperAccount, RiskConfig

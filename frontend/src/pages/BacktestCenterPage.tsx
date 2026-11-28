@@ -35,15 +35,151 @@ interface RunningJobState {
 
 const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
   {
-    label: '全周期冠军V3 · N=15等权+前30%护盘(推荐)',
+    label: '🏆 V5-P10 进取满攻 (推荐 · 42因子+4批错峰)',
     values: {
-      name: '全周期冠军V3-N15等权+前30%大盘护盘+N75防追高',
+      name: 'Champion V5-P10 进取满攻 (42因子异构+4批错峰+高波过滤+Score×逆波)',
+      start_date: '',
+      end_date: '',
+      model_mode: 'v5_hetero',
+      holding_mode: 'tranche',
+      regime_profile: 'v5_floor30',
+      weight_method: 'score_inv_vol',
+      n_tranches: 4,
+      tranche_step_days: 5,
+      target_holdings: 15,
+      buffer_rank: 35,
+      score_alpha: 0.5,
+      inv_vol_beta: 1.0,
+      max_vol_pct: 0.75,
+      min_mcap_yi: 0,
+      equity_budget_scale: 1.0,
+      enable_rescue_l3: true,
+      slippage_bps: 10,
+      cash_yield_rate: 0,
+      enable_regime_timing: true,
+      enable_technical_filter: true,
+      include_heatmap: false,
+    },
+  },
+  {
+    label: 'V5-P10 满攻 + 2%闲置货基 (实盘口径)',
+    values: {
+      name: 'Champion V5-P10 进取满攻 + 2%闲置货基收益',
+      start_date: '',
+      end_date: '',
+      model_mode: 'v5_hetero',
+      holding_mode: 'tranche',
+      regime_profile: 'v5_floor30',
+      weight_method: 'score_inv_vol',
+      n_tranches: 4,
+      tranche_step_days: 5,
+      target_holdings: 15,
+      buffer_rank: 35,
+      score_alpha: 0.5,
+      inv_vol_beta: 1.0,
+      max_vol_pct: 0.75,
+      min_mcap_yi: 0,
+      equity_budget_scale: 1.0,
+      enable_rescue_l3: true,
+      slippage_bps: 10,
+      cash_yield_rate: 0.02,
+      enable_regime_timing: true,
+      enable_technical_filter: true,
+      include_heatmap: false,
+    },
+  },
+  {
+    label: 'V5-P10 稳健均衡 (85%权益+2%货基 · 回撤<20%)',
+    values: {
+      name: 'Champion V5-P10 稳健均衡 (85%权益+2%货基 · 低回撤)',
+      start_date: '',
+      end_date: '',
+      model_mode: 'v5_hetero',
+      holding_mode: 'tranche',
+      regime_profile: 'v5_floor30',
+      weight_method: 'score_inv_vol',
+      n_tranches: 4,
+      tranche_step_days: 5,
+      target_holdings: 15,
+      buffer_rank: 35,
+      score_alpha: 0.5,
+      inv_vol_beta: 1.0,
+      max_vol_pct: 0.75,
+      min_mcap_yi: 0,
+      equity_budget_scale: 0.85,
+      enable_rescue_l3: true,
+      slippage_bps: 10,
+      cash_yield_rate: 0.02,
+      enable_regime_timing: true,
+      enable_technical_filter: true,
+      include_heatmap: false,
+    },
+  },
+  {
+    label: 'V5-P10 严格禁微盘 (总市值≥30亿)',
+    values: {
+      name: 'Champion V5-P10 禁微盘版 (硬性总市值>=30亿)',
+      start_date: '',
+      end_date: '',
+      model_mode: 'v5_hetero',
+      holding_mode: 'tranche',
+      regime_profile: 'v5_floor30',
+      weight_method: 'score_inv_vol',
+      n_tranches: 4,
+      tranche_step_days: 5,
+      target_holdings: 15,
+      buffer_rank: 35,
+      score_alpha: 0.5,
+      inv_vol_beta: 1.0,
+      max_vol_pct: 0.75,
+      min_mcap_yi: 30,
+      equity_budget_scale: 1.0,
+      enable_rescue_l3: true,
+      slippage_bps: 10,
+      cash_yield_rate: 0,
+      enable_regime_timing: true,
+      enable_technical_filter: true,
+      include_heatmap: false,
+    },
+  },
+  {
+    label: '压力: V5-P10 20bps双倍滑点',
+    values: {
+      name: '压力测试-V5-P10进取满攻(20bps双倍滑点)',
+      start_date: '',
+      end_date: '',
+      model_mode: 'v5_hetero',
+      holding_mode: 'tranche',
+      regime_profile: 'v5_floor30',
+      weight_method: 'score_inv_vol',
+      n_tranches: 4,
+      tranche_step_days: 5,
+      target_holdings: 15,
+      buffer_rank: 35,
+      score_alpha: 0.5,
+      inv_vol_beta: 1.0,
+      max_vol_pct: 0.75,
+      min_mcap_yi: 0,
+      equity_budget_scale: 1.0,
+      enable_rescue_l3: true,
+      slippage_bps: 20,
+      cash_yield_rate: 0,
+      enable_regime_timing: true,
+      enable_technical_filter: true,
+      include_heatmap: false,
+    },
+  },
+  {
+    label: '对照: 旧版 Champion V3 (20因子动态)',
+    values: {
+      name: '对照实验-旧版Champion V3(20因子Huber10d动态持有)',
       start_date: '',
       end_date: '',
       model_mode: 'regression',
       ensemble_seeds_count: 6,
-      weight_method: 'equal_weight',
       holding_mode: 'dynamic',
+      regime_profile: 'v3_legacy',
+      weight_method: 'equal_weight',
       min_hold_days: 10,
       buffer_rank: 45,
       deep_exit_rank: 150,
@@ -66,134 +202,6 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       include_heatmap: false,
     },
   },
-  {
-    label: '冠军V3 + 1.5%闲置货基收益(实盘口径)',
-    values: {
-      name: '全周期冠军V3-N15等权+1.5%闲置货基收益',
-      start_date: '',
-      end_date: '',
-      model_mode: 'regression',
-      ensemble_seeds_count: 6,
-      weight_method: 'equal_weight',
-      holding_mode: 'dynamic',
-      min_hold_days: 10,
-      buffer_rank: 45,
-      deep_exit_rank: 150,
-      exit_confirm_days: 3,
-      swap_score_gap: 0.7,
-      profit_ride_pct: 0.1,
-      profit_protect_pct: 0.15,
-      stop_cooldown_days: 5,
-      target_holdings: 15,
-      hard_stop_pct: 0.08,
-      atr_stop_mult: 2.5,
-      slippage_bps: 10,
-      bull_mom_h120_weight: 0.25,
-      bull_mom_ret20_weight: 0,
-      non_bull_dl250_weight: 0.1,
-      non_bull_bp250_weight: 0.1,
-      cash_yield_rate: 0.015,
-      enable_regime_timing: true,
-      enable_technical_filter: true,
-      include_heatmap: false,
-    },
-  },
-  {
-    label: '极低回撤版V3 · N=15风险平价',
-    values: {
-      name: '极低回撤版V3-N15风险平价+双态锚定',
-      start_date: '',
-      end_date: '',
-      model_mode: 'regression',
-      ensemble_seeds_count: 6,
-      weight_method: 'risk_parity',
-      holding_mode: 'dynamic',
-      min_hold_days: 10,
-      buffer_rank: 45,
-      deep_exit_rank: 150,
-      exit_confirm_days: 3,
-      swap_score_gap: 0.7,
-      profit_ride_pct: 0.1,
-      profit_protect_pct: 0.15,
-      stop_cooldown_days: 5,
-      target_holdings: 15,
-      hard_stop_pct: 0.08,
-      atr_stop_mult: 2.5,
-      slippage_bps: 10,
-      bull_mom_h120_weight: 0.25,
-      bull_mom_ret20_weight: 0,
-      non_bull_dl250_weight: 0.1,
-      non_bull_bp250_weight: 0.1,
-      enable_regime_timing: true,
-      enable_technical_filter: true,
-      include_heatmap: false,
-    },
-  },
-  {
-    label: '对照:纯模型(关闭双态叠加)',
-    values: {
-      name: '对照实验-Huber10日Bag6纯模型(关双态叠加)',
-      model_mode: 'regression',
-      ensemble_seeds_count: 6,
-      weight_method: 'equal_weight',
-      holding_mode: 'dynamic',
-      min_hold_days: 10,
-      buffer_rank: 45,
-      deep_exit_rank: 150,
-      exit_confirm_days: 3,
-      swap_score_gap: 0.7,
-      profit_ride_pct: 0.1,
-      profit_protect_pct: 0.15,
-      stop_cooldown_days: 5,
-      target_holdings: 15,
-      hard_stop_pct: 0.08,
-      atr_stop_mult: 2.5,
-      slippage_bps: 10,
-      bull_mom_h120_weight: 0,
-      bull_mom_ret20_weight: 0,
-      non_bull_dl250_weight: 0,
-      non_bull_bp250_weight: 0,
-      enable_regime_timing: true,
-      enable_technical_filter: true,
-      include_heatmap: false,
-    },
-  },
-  {
-    label: '对照:固定10日',
-    values: {
-      name: '对照实验-固定10日调仓',
-      holding_mode: 'fixed',
-      rebalance_days: 10,
-      buffer_rank: 25,
-      include_heatmap: false,
-    },
-  },
-  {
-    label: '消融:关择时',
-    values: {
-      name: '消融实验-动态持有(关大盘择时)',
-      holding_mode: 'dynamic',
-      enable_regime_timing: false,
-      enable_technical_filter: true,
-      include_heatmap: false,
-    },
-  },
-  {
-    label: '压力:20bps滑点',
-    values: {
-      name: '压力测试-冠军V3(20bps双倍滑点)',
-      holding_mode: 'dynamic',
-      weight_method: 'equal_weight',
-      target_holdings: 15,
-      buffer_rank: 45,
-      bull_mom_h120_weight: 0.25,
-      bull_mom_ret20_weight: 0,
-      non_bull_dl250_weight: 0.1,
-      non_bull_bp250_weight: 0.1,
-      slippage_bps: 20,
-      include_heatmap: false,
-    },
-  },
 ];
 
 export const BacktestCenterPage: React.FC = () => {
@@ -203,8 +211,10 @@ export const BacktestCenterPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [job, setJob] = useState<RunningJobState | null>(null);
   const [form] = Form.useForm();
-  const holdingMode = Form.useWatch('holding_mode', form) || 'dynamic';
+  const holdingMode = Form.useWatch('holding_mode', form) || 'tranche';
+  const modelMode = Form.useWatch('model_mode', form) || 'v5_hetero';
   const jobRef = useRef<RunningJobState | null>(null);
+  const doneJobIdsRef = useRef<Set<string>>(new Set());
   jobRef.current = job;
 
   const refreshCache = async () => {
@@ -213,6 +223,21 @@ export const BacktestCenterPage: React.FC = () => {
       setCacheStatus(cs);
     } catch {
       // ignore
+    }
+  };
+
+  const selectSeqRef = useRef(0);
+
+  const selectRun = async (id: string) => {
+    if (!id) return;
+    const seq = ++selectSeqRef.current;
+    try {
+      const detail = await api.getBacktestRun(id);
+      if (seq === selectSeqRef.current && detail) setActiveRun(detail);
+    } catch (e: any) {
+      if (seq === selectSeqRef.current) {
+        message.error(e?.response?.data?.detail || '加载回测详情失败');
+      }
     }
   };
 
@@ -239,6 +264,8 @@ export const BacktestCenterPage: React.FC = () => {
 
   const finishJob = async (runId: string, elapsed?: number, cacheInfo?: any) => {
     setJob(null);
+    if (!runId || doneJobIdsRef.current.has(runId)) return;
+    doneJobIdsRef.current.add(runId);
     await Promise.all([loadRuns(runId), refreshCache()]);
     const hitMsg = cacheInfo?.disk_cache_hit
       ? '（命中磁盘二级缓存 · 重启秒级完成）'
@@ -251,19 +278,26 @@ export const BacktestCenterPage: React.FC = () => {
     message.success(`全市场 Walk-Forward 精确回测完成${secMsg}${hitMsg}`);
   };
 
+  const failJob = (runId: string, errText?: string) => {
+    setJob(null);
+    if (runId && doneJobIdsRef.current.has(runId)) return;
+    if (runId) doneJobIdsRef.current.add(runId);
+    message.error(`回测执行失败: ${errText || '未知错误'}`);
+    loadRuns();
+  };
+
   // Real-time WebSocket progress updates
   useAlphaWebSocket((evt) => {
     if (evt.channel !== 'task_progress' || evt.payload?.mode !== 'backtest') return;
     const p = evt.payload;
+    const rid = p.run_id || p.task_id;
     if (p.stage === 'done') {
-      finishJob(p.run_id || p.task_id, p.elapsed_sec, p.cache_info);
+      void finishJob(rid, p.elapsed_sec, p.cache_info);
     } else if (p.stage === 'error') {
-      setJob(null);
-      message.error(`回测执行失败: ${p.error || '未知错误'}`);
-      loadRuns();
-    } else {
+      failJob(rid, p.error);
+    } else if (!rid || !doneJobIdsRef.current.has(rid)) {
       setJob({
-        jobId: p.run_id || p.task_id,
+        jobId: rid,
         name: p.name || jobRef.current?.name || '全市场回测',
         stage: p.stage || '运行中...',
         pct: Math.round((p.pct || 0) * 100),
@@ -280,7 +314,7 @@ export const BacktestCenterPage: React.FC = () => {
       .listBacktestJobs()
       .then((jobs: any[]) => {
         const active = (jobs || []).find((j) => j.status === 'RUNNING');
-        if (active) {
+        if (active && !doneJobIdsRef.current.has(active.job_id)) {
           setJob({
             jobId: active.job_id,
             name: active.name || '全市场回测',
@@ -293,34 +327,45 @@ export const BacktestCenterPage: React.FC = () => {
       .catch(() => {});
   }, []);
 
-  // Reliable 2.5s polling fallback while a job is active (guarantees zero missed completions)
+  // Reliable 2.5s polling fallback while a job is active (guarantees zero missed completions & zero stale overwrites)
   useEffect(() => {
     if (!job?.jobId) return;
+    const jid = job.jobId;
+    const jName = job.name;
+    let cancelled = false;
     const timer = window.setInterval(async () => {
+      if (cancelled) return;
       try {
-        const st = await api.getBacktestJob(job.jobId);
+        const st = await api.getBacktestJob(jid);
+        if (cancelled) return;
+        const rid = st.run_id || jid;
         if (st.status === 'DONE') {
           window.clearInterval(timer);
-          finishJob(st.run_id || job.jobId, st.elapsed_sec, st.cache_info);
+          void finishJob(rid, st.elapsed_sec, st.cache_info);
         } else if (st.status === 'FAILED') {
           window.clearInterval(timer);
-          setJob(null);
-          message.error(`回测执行失败: ${st.error || '未知错误'}`);
-          loadRuns();
-        } else {
+          failJob(rid, st.error);
+        } else if (!doneJobIdsRef.current.has(rid) && !doneJobIdsRef.current.has(jid)) {
           setJob({
             jobId: st.job_id,
-            name: st.name || job.name,
+            name: st.name || jName,
             stage: st.stage || '后台计算中...',
             pct: Math.round((st.pct || 0) * 100),
             elapsedSec: Number(st.elapsed_sec || 0),
           });
         }
-      } catch {
-        // ignore transient poll glitch
+      } catch (err: any) {
+        if (cancelled) return;
+        if (err?.response?.status === 404) {
+          window.clearInterval(timer);
+          setJob(null);
+        }
       }
     }, 2500);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [job?.jobId]);
 
   const handleRun = async () => {
@@ -456,7 +501,10 @@ export const BacktestCenterPage: React.FC = () => {
     if (!hm?.cells?.length) return null;
     const xs = hm.x_values.map((v: any) => `${hm.x_param}=${v}`);
     const ys = hm.y_values.map((v: any) => `${hm.y_param}=${v}`);
-    const vals = hm.cells.map((c: any) => c.value);
+    const vals = hm.cells.map((c: any) => Number(c.value ?? 0));
+    const minVal = vals.length ? Math.min(...vals) : 0;
+    const maxVal = vals.length ? Math.max(...vals) : 1;
+    const safeMax = maxVal === minVal ? minVal + 0.01 : maxVal;
     return {
       tooltip: {
         formatter: (p: any) => {
@@ -468,8 +516,8 @@ export const BacktestCenterPage: React.FC = () => {
       xAxis: { type: 'category' as const, data: xs },
       yAxis: { type: 'category' as const, data: ys },
       visualMap: {
-        min: Math.min(...vals),
-        max: Math.max(...vals),
+        min: minVal,
+        max: safeMax,
         orient: 'horizontal' as const,
         left: 'center',
         bottom: 0,
@@ -489,17 +537,32 @@ export const BacktestCenterPage: React.FC = () => {
   const fiOption = useMemo(() => {
     const fi = activeRun?.metrics?.feature_importance || {};
     const entries = Object.entries(fi)
-      .map(([k, v]: [string, any]) => ({ name: k, shap: Number(((v.shap || 0) * 100).toFixed(2)), gain: Number(((v.gain || 0) * 100).toFixed(2)) }))
+      .map(([k, v]: [string, any]) => ({
+        key: k,
+        label: v?.label || k,
+        shap: Number(((v?.shap || 0) * 100).toFixed(2)),
+        gain: Number(((v?.gain || 0) * 100).toFixed(2)),
+      }))
       .sort((a, b) => a.shap - b.shap)
       .slice(-10);
     return {
-      tooltip: { trigger: 'axis' as const },
-      legend: { top: 0, textStyle: { color: '#CBD5E1', fontSize: 11 }, data: ['TreeSHAP(%)', 'Gain(%)'] },
+      tooltip: {
+        trigger: 'axis' as const,
+        formatter: (params: any) => {
+          if (!Array.isArray(params) || !params.length) return '';
+          const idx = params[0].dataIndex;
+          const row = entries[idx];
+          const header = row ? `<b>${row.label}</b> <span style="color:#94A3B8">(${row.key})</span>` : params[0].name;
+          const lines = params.map((p: any) => `${p.marker}${p.seriesName}: <b>${p.value}%</b>`);
+          return [header, ...lines].join('<br/>');
+        },
+      },
+      legend: { top: 0, textStyle: { color: '#CBD5E1', fontSize: 11 }, data: ['SHAP贡献(%)', 'Gain(%)'] },
       grid: { left: 12, right: 20, top: 28, bottom: 20, containLabel: true },
       xAxis: { type: 'value' as const, splitLine: { lineStyle: { color: '#1E293B' } } },
-      yAxis: { type: 'category' as const, data: entries.map((e) => e.name), axisLabel: { fontSize: 11 } },
+      yAxis: { type: 'category' as const, data: entries.map((e) => e.label), axisLabel: { fontSize: 11 } },
       series: [
-        { name: 'TreeSHAP(%)', type: 'bar' as const, itemStyle: { color: '#F43F5E' }, data: entries.map((e) => e.shap) },
+        { name: 'SHAP贡献(%)', type: 'bar' as const, itemStyle: { color: '#F43F5E' }, data: entries.map((e) => e.shap) },
         { name: 'Gain(%)', type: 'bar' as const, itemStyle: { color: '#38BDF8' }, data: entries.map((e) => e.gain) },
       ],
     };
@@ -552,7 +615,7 @@ export const BacktestCenterPage: React.FC = () => {
             <Select
               style={{ width: 290 }}
               value={activeRun?.id}
-              onChange={(id) => loadRuns(id)}
+              onChange={(id) => selectRun(id)}
               options={doneRuns.map((r) => ({
                 value: r.id,
                 label: `${r.name} (${r.model_mode}/${r.weight_method}) · 夏普 ${r.sharpe_ratio ?? '-'}`,
@@ -585,12 +648,12 @@ export const BacktestCenterPage: React.FC = () => {
           {/* 1-Click Experiment Presets */}
           <div>
             <div className="text-[11px] text-slate-400 mb-1.5">一键实验预设（点击自动填参）：</div>
-            <div className="flex flex-wrap gap-1">
+            <div className="flex flex-wrap gap-1.5">
               {PRESETS.map((p) => (
                 <Tag
                   key={p.label}
                   color="geekblue"
-                  className="cursor-pointer m-0 hover:opacity-80"
+                  className="cursor-pointer m-0 hover:opacity-80 !whitespace-normal !max-w-full leading-snug py-0.5"
                   onClick={() => form.setFieldsValue(p.values)}
                 >
                   {p.label}
@@ -604,13 +667,22 @@ export const BacktestCenterPage: React.FC = () => {
             layout="vertical"
             size="small"
             initialValues={{
-              name: '全周期冠军V3-N15等权+前30%大盘护盘+N75防追高(2021~2026)',
+              name: 'Champion V5-P10 进取满攻 (42因子异构+4批错峰+高波过滤+Score×逆波)',
               start_date: '',
               end_date: '',
-              model_mode: 'regression',
+              model_mode: 'v5_hetero',
               ensemble_seeds_count: 6,
-              weight_method: 'equal_weight',
-              holding_mode: 'dynamic',
+              weight_method: 'score_inv_vol',
+              holding_mode: 'tranche',
+              regime_profile: 'v5_floor30',
+              n_tranches: 4,
+              tranche_step_days: 5,
+              score_alpha: 0.5,
+              inv_vol_beta: 1.0,
+              max_vol_pct: 0.75,
+              min_mcap_yi: 0,
+              equity_budget_scale: 1.0,
+              enable_rescue_l3: true,
               rebalance_days: 10,
               min_hold_days: 10,
               deep_exit_rank: 150,
@@ -620,7 +692,7 @@ export const BacktestCenterPage: React.FC = () => {
               profit_protect_pct: 0.15,
               stop_cooldown_days: 5,
               target_holdings: 15,
-              buffer_rank: 45,
+              buffer_rank: 35,
               hard_stop_pct: 0.08,
               atr_stop_mult: 2.5,
               slippage_bps: 10,
@@ -636,14 +708,14 @@ export const BacktestCenterPage: React.FC = () => {
             }}
           >
             <Form.Item name="name" label="实验名称（便于多轮对比）" rules={[{ required: true, message: '请输入实验名称' }]}>
-              <Input placeholder="例如：全周期冠军V3(2021~2026)" />
+              <Input placeholder="例如：Champion V5-P10 进取满攻" />
             </Form.Item>
             <div className="mb-2">
               <div className="text-[11px] text-slate-400 mb-1">快捷回测区间：</div>
               <div className="flex flex-wrap gap-1">
                 {[
-                  { label: '完整5.8年牛熊', s: '', e: '' },
-                  { label: '24年8月至今', s: '2024-08-15', e: '' },
+                  { label: '完整牛熊(全库)', s: '', e: '' },
+                  { label: '24年1月盲考至今', s: '2024-01-01', e: '' },
                   { label: '25年1月至今', s: '2025-01-01', e: '' },
                   { label: '21~24年熊市大考', s: '2021-03-18', e: '2024-08-15' },
                 ].map((rg) => (
@@ -666,40 +738,132 @@ export const BacktestCenterPage: React.FC = () => {
                 <Input type="date" />
               </Form.Item>
             </div>
-            <Form.Item name="holding_mode" label="持有与调仓策略">
+            <Form.Item name="holding_mode" label="持有与调仓架构">
               <Select
                 options={[
-                  { value: 'dynamic', label: '最优动态持有 (事件驱动 · 推荐)' },
+                  { value: 'tranche', label: 'V5 4批错峰净额轮动 (零日历抽奖 · 推荐)' },
+                  { value: 'dynamic', label: 'V3 动态持有 (事件驱动对照)' },
                   { value: 'fixed', label: '固定周期调仓 (对照模式)' },
                 ]}
               />
             </Form.Item>
             <div className="grid grid-cols-3 gap-2">
-              <Form.Item name="model_mode" label="LightGBM 模式 (10日)" className="col-span-2">
-                <Select options={[{ value: 'regression', label: 'Huber 回归 (推荐)' }, { value: 'lambdarank', label: 'LambdaRank (对照)' }]} />
-              </Form.Item>
-              <Form.Item name="ensemble_seeds_count" label="集成种子">
+              <Form.Item name="model_mode" label="选股引擎" className={modelMode === 'v5_hetero' ? 'col-span-3' : 'col-span-2'}>
                 <Select
                   options={[
-                    { value: 6, label: '6-Seed(推荐)' },
-                    { value: 3, label: '3-Seed(快)' },
-                    { value: 12, label: '12-Seed(极稳)' },
-                    { value: 1, label: '1-Seed' },
+                    { value: 'v5_hetero', label: 'V5 42因子异构多周期 (LGB 10/20/40d + Ridge · 推荐)' },
+                    { value: 'regression', label: 'V3 Huber 回归 (20因子10日对照)' },
+                    { value: 'lambdarank', label: 'LambdaRank 排序 (对照)' },
+                  ]}
+                />
+              </Form.Item>
+              {modelMode !== 'v5_hetero' && (
+                <Form.Item name="ensemble_seeds_count" label="集成种子">
+                  <Select
+                    options={[
+                      { value: 6, label: '6-Seed' },
+                      { value: 3, label: '3-Seed' },
+                      { value: 12, label: '12-Seed' },
+                      { value: 1, label: '1-Seed' },
+                    ]}
+                  />
+                </Form.Item>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <Form.Item name="weight_method" label="组合权重算法">
+                <Select
+                  options={[
+                    { value: 'score_inv_vol', label: 'Score×逆波动率 (V5推荐)' },
+                    { value: 'equal_weight', label: '等权组合 (EW)' },
+                    { value: 'risk_parity', label: '纯逆波/风险平价' },
+                  ]}
+                />
+              </Form.Item>
+              <Form.Item name="regime_profile" label="大盘择时方案">
+                <Select
+                  options={[
+                    { value: 'v5_floor30', label: 'V5 G5熊市30%+L3救生艇' },
+                    { value: 'v3_legacy', label: 'V3 传统择时(对照)' },
                   ]}
                 />
               </Form.Item>
             </div>
-            <Form.Item name="weight_method" label="组合优化权重">
-              <Select options={[{ value: 'equal_weight', label: '等权组合 (Equal Weight · 推荐)' }, { value: 'risk_parity', label: '风险平价 (Risk Parity · 极低回撤)' }]} />
-            </Form.Item>
-            {holdingMode === 'dynamic' ? (
+            {holdingMode === 'tranche' ? (
+              <>
+                <div className="grid grid-cols-3 gap-2">
+                  <Form.Item name="n_tranches" label="错峰批数">
+                    <InputNumber min={1} max={10} className="w-full" />
+                  </Form.Item>
+                  <Form.Item name="tranche_step_days" label="步长(日)">
+                    <InputNumber min={1} max={20} className="w-full" />
+                  </Form.Item>
+                  <Form.Item name="target_holdings" label="单批股数">
+                    <InputNumber min={5} max={25} className="w-full" />
+                  </Form.Item>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <Form.Item name="buffer_rank" label="批内缓冲带排名">
+                    <InputNumber min={10} max={80} className="w-full" />
+                  </Form.Item>
+                  <Form.Item
+                    name="max_vol_pct"
+                    label={<Tooltip title="剔除全市场20日波动率最高的尾部赌场股（默认 0.75 即剔除最高 25% 高波标的）">高波赌场过滤上限</Tooltip>}
+                  >
+                    <InputNumber min={0.3} max={1.0} step={0.05} className="w-full" />
+                  </Form.Item>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <Form.Item
+                    name="score_alpha"
+                    label={<Tooltip title="Score 确信度倾斜系数 exp(alpha * z)，默认 0.5">Score倾斜(α)</Tooltip>}
+                  >
+                    <InputNumber min={0} max={2.0} step={0.1} className="w-full" />
+                  </Form.Item>
+                  <Form.Item
+                    name="inv_vol_beta"
+                    label={<Tooltip title="逆波动率惩罚指数 1 / vol^beta，默认 1.0">逆波指数(β)</Tooltip>}
+                  >
+                    <InputNumber min={0} max={2.0} step={0.25} className="w-full" />
+                  </Form.Item>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <Form.Item
+                    name="equity_budget_scale"
+                    label={<Tooltip title="1.0=进取满攻；0.85=稳健均衡（15%永久短债/货基缓冲，回撤<20%）">权益预算比例</Tooltip>}
+                  >
+                    <InputNumber min={0.2} max={1.0} step={0.05} className="w-full" />
+                  </Form.Item>
+                  <Form.Item
+                    name="min_mcap_yi"
+                    label={<Tooltip title="硬性总市值下限（亿元）；0=默认全市场流动性过滤，可设 30 或 50 禁用小微盘">最低总市值(亿)</Tooltip>}
+                  >
+                    <InputNumber min={0} max={500} step={10} className="w-full" />
+                  </Form.Item>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <Form.Item name="slippage_bps" label="滑点 (bps)">
+                    <InputNumber min={0} max={50} className="w-full" />
+                  </Form.Item>
+                  <Form.Item name="cash_yield_rate" label="闲置现金底薪">
+                    <Select
+                      options={[
+                        { value: 0, label: '0% (纯股票)' },
+                        { value: 0.015, label: '1.5% 货基' },
+                        { value: 0.02, label: '2.0% 货基/逆回购' },
+                      ]}
+                    />
+                  </Form.Item>
+                </div>
+              </>
+            ) : holdingMode === 'dynamic' ? (
               <>
                 <div className="grid grid-cols-2 gap-2">
                   <Form.Item name="min_hold_days" label="最小持有期(日)">
                     <InputNumber min={1} max={30} className="w-full" />
                   </Form.Item>
                   <Form.Item name="target_holdings" label="目标持股数">
-                    <InputNumber min={5} max={20} className="w-full" />
+                    <InputNumber min={5} max={25} className="w-full" />
                   </Form.Item>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
@@ -726,81 +890,71 @@ export const BacktestCenterPage: React.FC = () => {
                     <InputNumber min={0.03} max={0.5} step={0.02} className="w-full" />
                   </Form.Item>
                 </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <Form.Item name="profit_protect_pct" label="保本止盈阈值">
+                    <InputNumber min={0.05} max={0.5} step={0.02} className="w-full" />
+                  </Form.Item>
+                  <Form.Item name="slippage_bps" label="滑点 (bps)">
+                    <InputNumber min={0} max={50} className="w-full" />
+                  </Form.Item>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <Form.Item name="hard_stop_pct" label="硬止损比例">
+                    <InputNumber min={0.03} max={0.2} step={0.01} className="w-full" />
+                  </Form.Item>
+                  <Form.Item name="atr_stop_mult" label="ATR止损倍数">
+                    <InputNumber min={1.0} max={5.0} step={0.5} className="w-full" />
+                  </Form.Item>
+                </div>
+                <Form.Item name="cash_yield_rate" label="闲置现金货币底薪">
+                  <Select
+                    options={[
+                      { value: 0, label: '0% · 纯股票 Alpha 口径 (默认)' },
+                      { value: 0.015, label: '1.5% · 货币 ETF 保守底薪' },
+                      { value: 0.02, label: '2.0% · 国债逆回购参考底薪' },
+                    ]}
+                  />
+                </Form.Item>
               </>
             ) : (
-              <div className="grid grid-cols-2 gap-2">
-                <Form.Item name="rebalance_days" label="固定调仓周期(日)">
-                  <InputNumber min={1} max={20} className="w-full" />
+              <>
+                <div className="grid grid-cols-2 gap-2">
+                  <Form.Item name="rebalance_days" label="固定调仓周期(日)">
+                    <InputNumber min={1} max={20} className="w-full" />
+                  </Form.Item>
+                  <Form.Item name="target_holdings" label="目标持股数">
+                    <InputNumber min={5} max={25} className="w-full" />
+                  </Form.Item>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <Form.Item name="buffer_rank" label="换手缓冲带排名">
+                    <InputNumber min={10} max={80} className="w-full" />
+                  </Form.Item>
+                  <Form.Item name="slippage_bps" label="滑点 (bps)">
+                    <InputNumber min={0} max={50} className="w-full" />
+                  </Form.Item>
+                </div>
+                <Form.Item name="cash_yield_rate" label="闲置现金货币底薪">
+                  <Select
+                    options={[
+                      { value: 0, label: '0% · 纯股票 Alpha 口径 (默认)' },
+                      { value: 0.015, label: '1.5% · 货币 ETF 保守底薪' },
+                      { value: 0.02, label: '2.0% · 国债逆回购参考底薪' },
+                    ]}
+                  />
                 </Form.Item>
-                <Form.Item name="target_holdings" label="目标持股数">
-                  <InputNumber min={5} max={20} className="w-full" />
-                </Form.Item>
-              </div>
+              </>
             )}
-            <div className="grid grid-cols-2 gap-2">
-              {holdingMode === 'fixed' ? (
-                <Form.Item name="buffer_rank" label="换手缓冲带排名">
-                  <InputNumber min={10} max={80} className="w-full" />
-                </Form.Item>
-              ) : (
-                <Form.Item name="profit_protect_pct" label="保本止盈阈值">
-                  <InputNumber min={0.05} max={0.5} step={0.02} className="w-full" />
-                </Form.Item>
-              )}
-              <Form.Item name="slippage_bps" label="滑点 (bps)">
-                <InputNumber min={0} max={50} className="w-full" />
-              </Form.Item>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <Form.Item name="hard_stop_pct" label="硬止损比例">
-                <InputNumber min={0.03} max={0.2} step={0.01} className="w-full" />
-              </Form.Item>
-              <Form.Item name="atr_stop_mult" label="ATR止损倍数">
-                <InputNumber min={1.0} max={5.0} step={0.5} className="w-full" />
-              </Form.Item>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <Form.Item
-                name="bull_mom_h120_weight"
-                label={<Tooltip title="仅在 OFFENSIVE 强牛状态生效：叠加距120日新高突破 Z-Score，捕捉无套牢盘主升浪龙头（默认 0.25，非强牛=0）">强牛新高倾斜</Tooltip>}
-              >
-                <InputNumber min={0} max={0.5} step={0.05} className="w-full" />
-              </Form.Item>
-              <Form.Item
-                name="bull_mom_ret20_weight"
-                label={<Tooltip title="仅在 OFFENSIVE 强牛状态生效：20日短线动量 Z-Score（实证 A 股短线追高易反转，默认 0 关闭）">强牛动量倾斜</Tooltip>}
-              >
-                <InputNumber min={0} max={0.5} step={0.02} className="w-full" />
-              </Form.Item>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <Form.Item
-                name="non_bull_dl250_weight"
-                label={<Tooltip title="仅在 NEUTRAL/DEFENSIVE 非牛市生效：压降距250日低点涨幅过大高位股，偏向年线低位安全垫（默认 0.10）">非牛低位距离</Tooltip>}
-              >
-                <InputNumber min={0} max={0.5} step={0.02} className="w-full" />
-              </Form.Item>
-              <Form.Item
-                name="non_bull_bp250_weight"
-                label={<Tooltip title="仅在 NEUTRAL/DEFENSIVE 非牛市生效：倾斜自身250日PB估值历史低位股，增强防守安全边际（默认 0.10）">非牛PB低位分位</Tooltip>}
-              >
-                <InputNumber min={0} max={0.5} step={0.02} className="w-full" />
-              </Form.Item>
-            </div>
-            <Form.Item
-              name="cash_yield_rate"
-              label={<Tooltip title="默认 0% 仅统计纯股票 Alpha；可切换 1.5%/1.8% 查看空仓期闲置现金配置货币ETF/国债逆回购的真实底薪视角">闲置现金货币底薪</Tooltip>}
-            >
-              <Select
-                options={[
-                  { value: 0, label: '0% · 纯股票 Alpha 口径 (默认)' },
-                  { value: 0.015, label: '1.5% · 货币 ETF 保守底薪' },
-                  { value: 0.018, label: '1.8% · 国债逆回购参考底薪' },
-                ]}
-              />
-            </Form.Item>
             <div className="grid grid-cols-2 gap-y-1 gap-x-2 mb-3">
               <Form.Item name="enable_regime_timing" label="大盘择时" valuePropName="checked" className="mb-0">
+                <Switch size="small" />
+              </Form.Item>
+              <Form.Item
+                name="enable_rescue_l3"
+                label={<Tooltip title="二八分化救生艇：当沪深300跑赢中证1000>8%且站上MA20时，自动切入前25%大盘价值质量核心标的">L3大盘救生艇</Tooltip>}
+                valuePropName="checked"
+                className="mb-0"
+              >
                 <Switch size="small" />
               </Form.Item>
               <Form.Item
@@ -813,7 +967,7 @@ export const BacktestCenterPage: React.FC = () => {
               </Form.Item>
               <Form.Item
                 name="include_ew_compare"
-                label={<Tooltip title="附带运行等权 vs 风险平价对照回测（风险平价需逐日算协方差矩阵，会多耗时约15~20秒，平时调参建议关闭）">权重对照</Tooltip>}
+                label={<Tooltip title="附带运行等权 / 风险平价对照回测曲线，直观对比当前加权方式（风险平价需逐日算协方差矩阵，平时调参建议关闭）">权重对照</Tooltip>}
                 valuePropName="checked"
                 className="mb-0"
               >
@@ -895,7 +1049,11 @@ export const BacktestCenterPage: React.FC = () => {
                   )}
                 </div>
                 <div className="quant-card p-4">
-                  <div className="text-sm font-semibold text-slate-200 mb-2">LightGBM 特征重要性 (TreeSHAP & Gain Top 10)</div>
+                  <div className="text-sm font-semibold text-slate-200 mb-2">
+                    {activeRun?.config?.model_mode === 'v5_hetero'
+                      ? 'V5 异构集成特征重要性 (TreeSHAP & Linear SHAP Top 10)'
+                      : 'LightGBM 特征重要性 (TreeSHAP & Gain Top 10)'}
+                  </div>
                   <EChartsBox option={fiOption} height={270} />
                 </div>
               </div>
@@ -912,7 +1070,7 @@ export const BacktestCenterPage: React.FC = () => {
                   pagination={{ pageSize: 6 }}
                   dataSource={runs}
                   onRow={(r) => ({
-                    onClick: () => r.status === 'DONE' && loadRuns(r.id),
+                    onClick: () => r.status === 'DONE' && selectRun(r.id),
                     className: r.id === activeRun?.id ? 'bg-sky-950/50 cursor-pointer' : r.status === 'DONE' ? 'cursor-pointer' : '',
                   })}
                   columns={[
@@ -940,8 +1098,16 @@ export const BacktestCenterPage: React.FC = () => {
                       title: '模型 / 权重',
                       render: (_: any, r: any) => (
                         <span className="text-xs">
-                          <Tag color="purple" className="m-0 mr-1">{r.model_mode}</Tag>
-                          <Tag color="geekblue" className="m-0">{r.weight_method === 'risk_parity' ? '风险平价' : '等权'}</Tag>
+                          <Tag color={r.model_mode === 'v5_hetero' ? 'magenta' : 'purple'} className="m-0 mr-1">
+                            {r.model_mode === 'v5_hetero' ? 'V5异构42f' : r.model_mode}
+                          </Tag>
+                          <Tag color="geekblue" className="m-0">
+                            {r.weight_method === 'score_inv_vol'
+                              ? 'Score×逆波'
+                              : r.weight_method === 'risk_parity'
+                                ? '风险平价'
+                                : '等权'}
+                          </Tag>
                         </span>
                       ),
                     },
@@ -949,7 +1115,13 @@ export const BacktestCenterPage: React.FC = () => {
                       title: '持有 / 参数摘要',
                       render: (_: any, r: any) => (
                         <span className="num text-[11px] text-slate-400">
-                          {r.holding_mode === 'dynamic' ? (
+                          {r.holding_mode === 'tranche' ? (
+                            <Tag color="cyan" className="m-0 mr-1">
+                              {r.n_tranches ?? 4}×{r.tranche_step_days ?? 5}日错峰
+                              {r.max_vol_pct && r.max_vol_pct < 0.99 ? ` / 滤高波${Math.round((1 - r.max_vol_pct) * 100)}%` : ''}
+                              {r.min_mcap_yi > 0 ? ` / ≥${r.min_mcap_yi}亿` : ''}
+                            </Tag>
+                          ) : r.holding_mode === 'dynamic' ? (
                             <Tag color="gold" className="m-0 mr-1">动态(锁{r.min_hold_days ?? 10}日/冷{r.stop_cooldown_days ?? 5}日)</Tag>
                           ) : (
                             <Tag color="default" className="m-0 mr-1">固定{r.rebalance_days}日</Tag>
@@ -1027,7 +1199,10 @@ export const BacktestCenterPage: React.FC = () => {
               </div>
 
               <div className="quant-card p-4 overflow-hidden">
-                <div className="text-sm font-semibold text-slate-200 mb-2">回测成交流水 (最近 50 笔)</div>
+                <div className="text-sm font-semibold text-slate-200 mb-2">
+                  回测成交流水 (最近 50 笔
+                  {activeRun.total_trades_count ? ` / 共 ${activeRun.total_trades_count} 笔` : ''})
+                </div>
                 <Table
                   rowKey={(r) => `${r.trade_date}_${r.ts_code}_${r.side}_${r.qty}_${r.price}_${r.amount}`}
                   size="small"

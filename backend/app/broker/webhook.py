@@ -17,10 +17,24 @@ from app.core.logging import get_logger
 logger = get_logger(__name__)
 
 
+def _fmt_factor_val(f: dict) -> str:
+    val = f.get("raw_value")
+    if val is None:
+        val = f.get("std_value")
+    if val is None:
+        val = f.get("value")
+    if val is None:
+        return "-"
+    try:
+        return f"{float(val):.3f}"
+    except (TypeError, ValueError):
+        return str(val)
+
+
 def format_trade_ticket_markdown(req: OrderRequest, order_id: str) -> str:
     action_cn = "买入 (BUY)" if req.side == "BUY" else "卖出 (SELL)"
     factors_lines = "\n".join(
-        f"- {f.get('label', f.get('name'))}: `{f.get('value', 0):.3f}` (SHAP `{f.get('shap', 0):+.4f}`)"
+        f"- {f.get('label', f.get('name'))}: `{_fmt_factor_val(f)}` (SHAP `{float(f.get('shap', 0) or 0):+.4f}`)"
         for f in (req.top_factors[:3] if req.top_factors else [])
     ) or "- 定期调仓 / 风控止损触发"
     tech_str = "、".join(req.tech_patterns) if req.tech_patterns else "无特殊形态"

@@ -20,9 +20,11 @@ interface Props {
   height?: number;
 }
 
+const EMPTY_MARKERS: MarkerSpec[] = [];
+
 export const KLineChart: React.FC<Props> = ({
   candles,
-  markers = [],
+  markers = EMPTY_MARKERS,
   stopLossPrice,
   takeProfitPrice,
   refPrice,
@@ -151,12 +153,20 @@ export const KLineChart: React.FC<Props> = ({
 
     chart.timeScale().fitContent();
 
+    let rafId: number | null = null;
     const ro = new ResizeObserver(() => {
-      if (el) chart.applyOptions({ width: el.clientWidth });
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        if (el && el.clientWidth > 0) {
+          chart.applyOptions({ width: el.clientWidth });
+        }
+      });
     });
     ro.observe(el);
 
     return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       ro.disconnect();
       chart.remove();
     };
@@ -212,7 +222,7 @@ export const KLineChart: React.FC<Props> = ({
         <span className="text-violet-400">MA10</span>
         <span className="text-sky-400 font-semibold">MA20 (核心共振线)</span>
         <span className="text-slate-400">MA60</span>
-        <span className="ml-auto text-slate-500">红涨绿跌 · TradingView Lightweight Charts</span>
+        <span className="ml-auto text-slate-500">前复权 (QFQ) · 红涨绿跌 · TradingView Lightweight Charts</span>
       </div>
       <div ref={containerRef} className="w-full rounded-lg overflow-hidden border border-slate-800" />
       <div className="rounded-lg border border-slate-800 bg-[#0F1624] p-2">

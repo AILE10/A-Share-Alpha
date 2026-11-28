@@ -33,19 +33,30 @@ DEFAULT_MIN_LIST_DAYS = 120
 DEFAULT_MIN_AVG_AMOUNT_20D = 50_000_000.0  # 5000 万元
 DEFAULT_MICRO_CAP_QUANTILE = 0.10          # 剔除总市值后 10%
 DEFAULT_MIN_PRICE = 2.5                    # 防 1 元面值退市硬底线（剔除 < 2.5 元低价仙股）
-DEFAULT_TARGET_HOLDINGS = 15               # Champion V2：15 只分散持股（单票约 6.5%，远低于 12% 风控红线，6/6 全年正收益）
-DEFAULT_BUFFER_RANK = 45                   # Champion V2：匹配 15 只持股的 3x 缓冲带（降换手 26%）
-DEFAULT_WEIGHT_METHOD = "equal_weight"     # Champion V2：动态持有下等权消除每日协方差再平衡摩擦
-DEFAULT_BULL_MOM_H120_WEIGHT = 0.25        # Champion V2：OFFENSIVE 强牛期纯距120日新高突破叠加（非强牛=0）
-DEFAULT_BULL_MOM_RET20_WEIGHT = 0.0        # Champion V2：关闭易短期均值回归的20日追高动量
-DEFAULT_NON_BULL_DL250_WEIGHT = 0.10       # Champion V2：非强牛期 250 日低位距离安全垫（远离年线高位、贴近年内低位）
-DEFAULT_NON_BULL_BP250_WEIGHT = 0.10       # Champion V2：非强牛期自身 250 日 PB 估值低位分位安全垫
-DEFAULT_DRAWDOWN_WARN_PCT = 0.11           # 防牛市锁仓预警线 -11%（保留 -12% 硬熔断红线不变）
-DEFAULT_DRAWDOWN_HALT_PCT = 0.12           # 组合硬熔断红线 -12%（永不放宽）
-DEFAULT_WARN_EXPOSURE_MULT = 0.70          # 预警态温和降仓至 70%（避免 0.50x 半速踏空主升浪）
-DEFAULT_DUAL_RESCUE_MIN_MCAP_QUANTILE = 0.70  # Champion V3：沪深300护盘救援收紧至全市场前30%大盘核心股
-DEFAULT_NEW_ENTRY_MIN_EXPOSURE = 0.60      # Champion V3：>=60%仓位(含60%大盘护盘)新开仓不受add_tol微调阈值阻挡
-DEFAULT_BLOCK_NEW_ENTRY_BULL_HOLD = True   # Champion V3：NEUTRAL 75%高位转弱过渡期仅续持老赢家、不追高开新仓
+DEFAULT_TARGET_HOLDINGS = 15               # Champion V5-P10：每批 15 只（4 批错峰净额约 25-30 只，单票远低于 12% 红线）
+DEFAULT_BUFFER_RANK = 35                   # Champion V5-P10：单批内前 35 名缓冲带（降低无效换手）
+DEFAULT_WEIGHT_METHOD = "score_inv_vol"    # Champion V5-P10：Score 确信度 × 逆波动率加权 (exp(0.5*z)/vol20)
+DEFAULT_HOLDING_MODE = "tranche"           # Champion V5-P10：4 批×5日=20日单账户净额错峰轮动（彻底消除日历抽奖）
+DEFAULT_MODEL_MODE = "v5_hetero"           # Champion V5-P10：42 因子异构多周期模型 (LGB 10/20/40d + Ridge 20/40d)
+DEFAULT_REGIME_PROFILE = "v5_floor30"      # Champion V5-P10：G5 熊市 30% 底仓保护 + L3 大盘核心救生艇 (80% / Top-25%)
+DEFAULT_N_TRANCHES = 4
+DEFAULT_TRANCHE_STEP_DAYS = 5
+DEFAULT_SCORE_ALPHA = 0.5
+DEFAULT_INV_VOL_BETA = 1.0
+DEFAULT_MAX_VOL_PCT = 0.75                 # 高波赌场尾部过滤：买入剔除全市场波动率最高 25% 标的
+DEFAULT_KEEP_VOL_PCT_PAD = 0.10            # 已持仓允许 +10% 波动缓冲带，防止临界抖动换手
+DEFAULT_EQUITY_BUDGET_SCALE = 1.00         # 进取满攻默认 100% 权益预算（可调 0.85 切稳健均衡版）
+DEFAULT_MIN_MCAP_YI = 0.0                  # 可选硬性总市值底线（亿元；0=全市场流动性过滤，可设 30/50）
+DEFAULT_BULL_MOM_H120_WEIGHT = 0.25        # Legacy V3：OFFENSIVE 强牛期距120日新高叠加
+DEFAULT_BULL_MOM_RET20_WEIGHT = 0.0        # Legacy V3：关闭易反转 20 日追高动量
+DEFAULT_NON_BULL_DL250_WEIGHT = 0.10       # Legacy V3：非强牛期 250 日低位距离安全垫
+DEFAULT_NON_BULL_BP250_WEIGHT = 0.10       # Legacy V3：非强牛期 250 日 PB 低位分位安全垫
+DEFAULT_DRAWDOWN_WARN_PCT = 0.11           # 组合回撤预警线 -11%（前置风控中间件硬底线不变）
+DEFAULT_DRAWDOWN_HALT_PCT = 0.12           # 组合硬熔断红线 -12%（前置风控中间件永不放宽）
+DEFAULT_WARN_EXPOSURE_MULT = 0.70          # 预警态温和降仓至 70%
+DEFAULT_DUAL_RESCUE_MIN_MCAP_QUANTILE = 0.75  # Champion V5：二八分化大盘救生艇聚焦全市场前 25% 核心蓝筹
+DEFAULT_NEW_ENTRY_MIN_EXPOSURE = 0.60      # >=60%仓位新开仓不受 add_tol 微调阈值阻挡
+DEFAULT_BLOCK_NEW_ENTRY_BULL_HOLD = True   # Legacy V3：NEUTRAL 75% 高位转弱过渡期仅续持老赢家
 
 # 4-Dimension 20 Core Factors Metadata
 FACTOR_DEFINITIONS: list[dict[str, str | int]] = [
@@ -77,6 +88,65 @@ FACTOR_DEFINITIONS: list[dict[str, str | int]] = [
 
 ALL_FACTOR_NAMES: list[str] = [str(f["name"]) for f in FACTOR_DEFINITIONS]
 FACTOR_META_MAP: dict[str, dict[str, str | int]] = {str(f["name"]): f for f in FACTOR_DEFINITIONS}
+
+# V5-P10 42-Factor Institutional Alpha & Style Library (17 Clean V3 + 9 V4 + 11 V5 + 5 Raw Style)
+V5_DROPPED_NOISY_FACTORS: frozenset[str] = frozenset({"main_net_inflow_ratio", "intraday_pos", "vol_ratio_5d"})
+
+V5_EXTRA_FACTOR_DEFINITIONS: list[dict[str, str | int]] = [
+    # V4 9 项正交量价/红利/质量因子
+    {"name": "div_yield_12m", "label": "12个月真实股息率", "dimension": "基本面质量与排雷", "direction": 1},
+    {"name": "neg_intra_20d", "label": "20日日内反转", "dimension": "量价与动量反转", "direction": 1},
+    {"name": "neg_turn_20d", "label": "20日低换手偏好", "dimension": "流动性与资金流", "direction": 1},
+    {"name": "neg_max_ret_20d", "label": "20日反博彩极值", "dimension": "波动率与筹码结构", "direction": 1},
+    {"name": "high_250d_prox", "label": "距250日新高距离", "dimension": "波动率与筹码结构", "direction": 1},
+    {"name": "ep_pos_only", "label": "正盈利收益率", "dimension": "基本面质量与排雷", "direction": 1},
+    {"name": "neg_skew_20d", "label": "20日收益负偏度", "dimension": "波动率与筹码结构", "direction": 1},
+    {"name": "sharpe_60d", "label": "60日波动率调整趋势", "dimension": "量价与动量反转", "direction": 1},
+    {"name": "quality_value", "label": "质量价值红利复合", "dimension": "基本面质量与排雷", "direction": 1},
+    # V5 11 项全新正交低波/微结构/熊市抗跌因子
+    {"name": "neg_turn_std_20d", "label": "20日换手稳定度", "dimension": "流动性与资金流", "direction": 1},
+    {"name": "neg_amp_20d", "label": "20日低真实振幅", "dimension": "波动率与筹码结构", "direction": 1},
+    {"name": "neg_intra_vol_20d", "label": "20日低日内波动", "dimension": "波动率与筹码结构", "direction": 1},
+    {"name": "neg_overnight_vol_20d", "label": "20日低隔夜波动", "dimension": "波动率与筹码结构", "direction": 1},
+    {"name": "neg_vol_of_vol_60d", "label": "60日低波之波", "dimension": "波动率与筹码结构", "direction": 1},
+    {"name": "neg_ret_volchg_corr_20d", "label": "20日量变收益负相关", "dimension": "量价与动量反转", "direction": 1},
+    {"name": "rev_10d", "label": "10日中期反转", "dimension": "量价与动量反转", "direction": 1},
+    {"name": "turn_adj_rev_20d", "label": "换手调整20日反转", "dimension": "量价与动量反转", "direction": 1},
+    {"name": "up_minus_dn_vol_20d", "label": "20日缩量下跌筹码", "dimension": "流动性与资金流", "direction": 1},
+    {"name": "close_vs_vwap_20d", "label": "20日收盘偏离均价", "dimension": "量价与动量反转", "direction": 1},
+    {"name": "float_ratio", "label": "流通市值占比", "dimension": "波动率与筹码结构", "direction": 1},
+    # V5 5 项非中性化风格交互坐标 (支持模型自动捕捉风格×Alpha非线性交互)
+    {"name": "raw_z_div_yield", "label": "风格·高股息坐标", "dimension": "风格交互坐标", "direction": 1},
+    {"name": "raw_z_neg_vol20", "label": "风格·低波动坐标", "dimension": "风格交互坐标", "direction": 1},
+    {"name": "raw_z_bp", "label": "风格·低估值BP坐标", "dimension": "风格交互坐标", "direction": 1},
+    {"name": "raw_z_high250", "label": "风格·年线动量坐标", "dimension": "风格交互坐标", "direction": 1},
+    {"name": "raw_z_log_mcap", "label": "风格·对数市值坐标", "dimension": "风格交互坐标", "direction": -1},
+]
+
+V5_STYLE_FEATURE_NAMES: list[str] = [
+    "raw_z_div_yield",
+    "raw_z_neg_vol20",
+    "raw_z_bp",
+    "raw_z_high250",
+    "raw_z_log_mcap",
+]
+
+V5_NEUTRALIZED_FACTOR_NAMES: list[str] = (
+    [n for n in ALL_FACTOR_NAMES if n not in V5_DROPPED_NOISY_FACTORS]
+    + [str(f["name"]) for f in V5_EXTRA_FACTOR_DEFINITIONS if not str(f["name"]).startswith("raw_z_")]
+)
+V5_FEATURE_NAMES: list[str] = V5_NEUTRALIZED_FACTOR_NAMES + V5_STYLE_FEATURE_NAMES
+ALL_FACTOR_META_MAP: dict[str, dict[str, str | int]] = {
+    **FACTOR_META_MAP,
+    **{str(f["name"]): f for f in V5_EXTRA_FACTOR_DEFINITIONS},
+    # Additional L3 rescue composite style pillars (for structured explainability & webhook display)
+    "raw_z_qv": {"name": "raw_z_qv", "label": "L3·质量估值综合", "dimension": "风格交互坐标", "direction": 1},
+    "raw_z_sharpe60": {"name": "raw_z_sharpe60", "label": "L3·60日夏普趋势", "dimension": "风格交互坐标", "direction": 1},
+}
+
+
+def get_factor_meta(name: str) -> dict[str, str | int]:
+    return ALL_FACTOR_META_MAP.get(name, {"name": name, "label": name, "dimension": "扩展因子", "direction": 1})
 
 
 def normalize_ts_code(raw_code: str) -> str:

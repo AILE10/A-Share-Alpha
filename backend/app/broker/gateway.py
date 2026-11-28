@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Callable
 
 from app.broker.assisted_adapter import AssistedSignalAdapter
@@ -84,6 +85,13 @@ class BrokerGateway:
         adapter = self.active_adapter(override_mode)
         return self.risk.execute(adapter, req)
 
+    def cancel_order(self, order_id: str, override_mode: BrokerMode | None = None) -> dict:
+        adapter = self.active_adapter(override_mode)
+        return self.risk.validate_and_cancel(adapter, order_id)
+
+    def close(self) -> None:
+        self.qmt.close()
+
     def test_webhooks(self) -> list[dict]:
         with self.sqlite.session_scope() as session:
             cfg = session.get(BrokerConfig, 1)
@@ -95,3 +103,35 @@ class BrokerGateway:
             send_wecom_markdown(wecom_url, msg),
             send_dingtalk_markdown(dt_url, "A-Share Alpha Studio 测试", msg, dt_secret),
         ]
+
+
+_gw_lock = threading.Lock()
+_gw_registry: dict[str, BrokerGateway] = {}
+
+
+def get_broker_gateway(
+    sqlite_db: SQLiteDatabase | None = None,
+    on_stage_order: Callable[[dict], None] | None = None,
+) -> BrokerGateway:
+    """Process-wide BrokerGateway singleton keyed by SQLite DB path so RiskMiddleware rate limits
+    and per-account locks persist across HTTP requests, scheduler jobs, and paper services."""
+    db = sqlite_db or get_sqlite_db()
+    key = str(db.db_path.resolve())
+    with _gw_lock:
+        gw = _gw_registry.get(key)
+        if gw is None or gw.sqlite is not db:
+            gw = BrokerGateway(db, on_stage_order=on_stage_order)
+            _gw_registry[key] = gw
+        elif on_stage_order is not None and gw.assisted.on_stage_order is None:
+            gw.assisted.on_stage_order = on_stage_order
+        return gw
+
+
+def reset_broker_gateways() -> None:
+    with _gw_lock:
+        for gw in _gw_registry.values():
+            try:
+                gw.close()
+            except Exception:  # noqa: BLE001
+                pass
+        _gw_registry.clear()

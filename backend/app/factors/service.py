@@ -61,21 +61,40 @@ class FactorEngine:
         res: FactorRunResult,
         factor_values_tail_days: int | None = None,
         universe_tail_days: int | None = None,
+        extra_raw: dict[str, pd.DataFrame] | None = None,
+        extra_std: dict[str, pd.DataFrame] | None = None,
+        extra_analysis: FactorAnalysis | None = None,
     ) -> dict[str, int]:
         uni = res.universe.to_long(tail_n=universe_tail_days)
         n_uni = self.db.upsert_df("universe_daily", uni)
 
-        # For full-market runs (>250 stocks), persist the trailing 60 trading days of raw/std factor_values
-        # (sufficient for 16x16 Spearman correlation & degradation tracking while keeping DuckDB compact),
-        # while always persisting the ENTIRE history of universe_daily & factor_ic_daily.
         tail_n = factor_values_tail_days
         if tail_n is None and len(res.panel.codes) > 250:
             tail_n = 60
 
         raw_long = res.factors.to_long(tail_n=tail_n)
+        raw_frames = [raw_long]
+        if extra_raw:
+            for name, df in extra_raw.items():
+                if name in res.factors.raw:
+                    continue
+                sub_df = df.iloc[-tail_n:] if (tail_n and len(df) > tail_n) else df
+                s = sub_df.stack(future_stack=True)
+                part = s.reset_index()
+                part.columns = ["trade_date", "ts_code", "raw_value"]
+                part["factor_name"] = name
+                part["is_degraded"] = False
+                raw_frames.append(part)
+        all_raw_long = pd.concat(raw_frames, ignore_index=True)
+
+        std_map = dict(res.std)
+        if extra_std:
+            for k, v in extra_std.items():
+                if k not in std_map:
+                    std_map[k] = v
 
         std_parts = []
-        for name, df in res.std.items():
+        for name, df in std_map.items():
             sub_df = df.iloc[-tail_n:] if (tail_n and len(df) > tail_n) else df
             s = sub_df.stack(future_stack=True)
             part = s.reset_index()
@@ -83,15 +102,23 @@ class FactorEngine:
             part["factor_name"] = name
             std_parts.append(part)
         std_long = pd.concat(std_parts, ignore_index=True)
-        merged = raw_long.merge(std_long, on=["trade_date", "ts_code", "factor_name"], how="left")
+        merged = all_raw_long.merge(std_long, on=["trade_date", "ts_code", "factor_name"], how="outer")
+        merged["is_degraded"] = merged["is_degraded"].fillna(False).astype(bool)
         merged = merged[merged["raw_value"].notna() | merged["std_value"].notna() | merged["is_degraded"]]
         merged["trade_date"] = pd.to_datetime(merged["trade_date"]).dt.date
         n_fac = self.db.upsert_df("factor_values", merged)
 
         n_ic = 0
-        if res.analysis is not None:
-            ic = res.analysis.ic_daily.copy()
-            ic = ic[ic["ic"].notna() | ic["rank_ic"].notna()]
+        ic_frames = []
+        if res.analysis is not None and not res.analysis.ic_daily.empty:
+            ic_frames.append(res.analysis.ic_daily)
+        if extra_analysis is not None and not extra_analysis.ic_daily.empty:
+            ic_frames.append(extra_analysis.ic_daily)
+        if ic_frames:
+            ic = pd.concat(ic_frames, ignore_index=True)
+            ic = ic[ic["ic"].notna() | ic["rank_ic"].notna()].drop_duplicates(
+                subset=["trade_date", "factor_name", "horizon"], keep="last"
+            )
             n_ic = self.db.upsert_df("factor_ic_daily", ic)
         logger.info("Persisted universe=%d factor_values=%d factor_ic=%d", n_uni, n_fac, n_ic)
         return {"universe_daily": n_uni, "factor_values": n_fac, "factor_ic_daily": n_ic}

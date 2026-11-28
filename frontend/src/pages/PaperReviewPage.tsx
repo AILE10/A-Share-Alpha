@@ -10,20 +10,25 @@ import {
 } from '@ant-design/icons';
 import { aShareColor, api, fmtNum, fmtPct } from '../services/api';
 import { ModelVersionItem, WeeklyReviewItem } from '../types/quant';
+import { useAlphaWebSocket } from '../services/ws';
 import { useAsyncTask } from '../hooks/useAsyncTask';
 import { TaskProgressBanner } from '../components/common/TaskProgressBanner';
 import { DailyWorkflowCard } from '../components/common/DailyWorkflowCard';
 
+const safeFixed = (v: number | null | undefined, digits: number): string =>
+  typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : '-';
+
 export const PaperReviewPage: React.FC = () => {
   const [accountState, setAccountState] = useState<any>(null);
   const [reviews, setReviews] = useState<WeeklyReviewItem[]>([]);
+  const [selectedReviewId, setSelectedReviewId] = useState<string>('');
   const [versions, setVersions] = useState<ModelVersionItem[]>([]);
   const [jobs, setJobs] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string>('');
-  const [retrainMode, setRetrainMode] = useState<string>('regression');
+  const [retrainMode, setRetrainMode] = useState<string>('v5_hetero');
   const [resetOpen, setResetOpen] = useState(false);
-  const [resetCash, setResetCash] = useState<number>(300000);
+  const [resetCash, setResetCash] = useState<number>(500000);
 
   const loadAll = async () => {
     try {
@@ -35,6 +40,11 @@ export const PaperReviewPage: React.FC = () => {
       ]);
       setAccountState(acc);
       setReviews(revs);
+      if (revs?.length) {
+        setSelectedReviewId((prev) => (prev && revs.some((r: any) => r.review_id === prev) ? prev : revs[0].review_id));
+      } else {
+        setSelectedReviewId('');
+      }
       setVersions(vers);
       setJobs(jbs);
     } catch (e: any) {
@@ -43,6 +53,27 @@ export const PaperReviewPage: React.FC = () => {
       setLoading(false);
     }
   };
+
+  useAlphaWebSocket((evt) => {
+    if (evt.channel === 'paper_nav' && evt.payload) {
+      const p = evt.payload;
+      setAccountState((prev: any) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          account: {
+            ...(prev.account || {}),
+            ...(p.total_equity !== undefined ? { total_equity: p.total_equity } : {}),
+            ...(p.cash !== undefined ? { cash: p.cash } : {}),
+            ...(p.market_value !== undefined ? { market_value: p.market_value } : {}),
+            ...(p.total_return !== undefined ? { total_return: p.total_return } : {}),
+            ...(p.current_drawdown !== undefined ? { current_drawdown: p.current_drawdown } : {}),
+            ...(p.fuse_status !== undefined ? { fuse_status: p.fuse_status } : {}),
+          },
+        };
+      });
+    }
+  });
 
   const paperTask = useAsyncTask({
     kinds: ['paper_intraday', 'paper_rebalance', 'weekly_review', 'model_retrain'],
@@ -55,7 +86,7 @@ export const PaperReviewPage: React.FC = () => {
       } else if (task.kind === 'weekly_review') {
         message.success('已生成最新周度复盘与 20 日因子衰减报告');
       } else if (task.kind === 'model_retrain') {
-        message.success('新模型版本（6-Seed Bagging）训练完成并已激活');
+        message.success('新模型版本训练完成并已激活');
       }
     },
     onError: (task, errMsg) => {
@@ -99,7 +130,7 @@ export const PaperReviewPage: React.FC = () => {
   const acct = accountState?.account || {};
   const positions = accountState?.positions || [];
   const orders = accountState?.orders || [];
-  const latestReview = reviews[0] || null;
+  const activeReview = reviews.find((r) => r.review_id === selectedReviewId) || reviews[0] || null;
 
   return (
     <div className="space-y-4">
@@ -187,7 +218,7 @@ export const PaperReviewPage: React.FC = () => {
               max={100000000}
               step={50000}
               value={resetCash}
-              onChange={(v) => setResetCash(Number(v || 300000))}
+              onChange={(v) => setResetCash(Number(v || 500000))}
               style={{ width: 200 }}
             />
           </div>
@@ -221,7 +252,17 @@ export const PaperReviewPage: React.FC = () => {
           <div className="text-[11px] text-slate-400">当前模式 / 熔断</div>
           <div className="mt-1 flex gap-1.5">
             <Tag color="blue">{acct.broker_mode}</Tag>
-            <Tag color={acct.fuse_status === 'HALTED' ? 'error' : 'cyan'}>{acct.fuse_status}</Tag>
+            <Tag
+              color={
+                acct.fuse_status === 'HALTED'
+                  ? 'error'
+                  : acct.fuse_status === 'WARNING'
+                    ? 'warning'
+                    : 'cyan'
+              }
+            >
+              {acct.fuse_status}
+            </Tag>
           </div>
         </div>
       </div>
@@ -247,7 +288,7 @@ export const PaperReviewPage: React.FC = () => {
                         { title: '总股数 / 可卖(T+1)', align: 'right' as const, render: (_: any, r: any) => <span className="num">{r.total_shares} / <b className="text-sky-400">{r.sellable_shares}</b></span> },
                         { title: '成本 / 现价', align: 'right' as const, render: (_: any, r: any) => <span className="num">{fmtNum(r.avg_cost)} / {fmtNum(r.current_price)}</span> },
                         { title: '止损位', dataIndex: 'stop_loss_price', align: 'right' as const, render: (v: number) => <span className="num text-emerald-400">¥{fmtNum(v)}</span> },
-                        { title: '仓位', dataIndex: 'weight', align: 'right' as const, render: (v: number) => <span className="num">{(v * 100).toFixed(2)}%</span> },
+                        { title: '仓位', dataIndex: 'weight', align: 'right' as const, render: (v: number) => <span className="num">{safeFixed((v ?? 0) * 100, 2)}%</span> },
                         { title: '浮动盈亏', dataIndex: 'unrealized_pnl', align: 'right' as const, render: (v: number, r: any) => <span className={`num font-semibold ${aShareColor(v)}`}>{v >= 0 ? '+' : ''}{fmtNum(v)} ({fmtPct(r.unrealized_pnl_pct)})</span> },
                       ]}
                     />
@@ -263,7 +304,7 @@ export const PaperReviewPage: React.FC = () => {
                         { title: '时间', dataIndex: 'created_at', render: (v: string) => <span className="num text-xs">{v?.slice(0, 19).replace('T', ' ')}</span> },
                         { title: '标的', render: (_: any, r: any) => <span className="num">{r.ts_code} {r.name}</span> },
                         { title: '方向', dataIndex: 'side', render: (v: string) => <Tag color={v === 'BUY' ? 'error' : 'success'}>{v}</Tag> },
-                        { title: '状态', dataIndex: 'status', render: (v: string) => <Tag color={v === 'FILLED' ? 'cyan' : v.startsWith('REJECT') ? 'error' : 'gold'}>{v}</Tag> },
+                        { title: '状态', dataIndex: 'status', render: (v: string) => <Tag color={v === 'FILLED' ? 'cyan' : String(v || '').startsWith('REJECT') ? 'error' : 'gold'}>{v}</Tag> },
                         { title: '委托/成交', align: 'right' as const, render: (_: any, r: any) => <span className="num">{r.request_qty} / {r.filled_qty}</span> },
                         { title: '成交均价', dataIndex: 'avg_fill_price', align: 'right' as const, render: (v: number) => <span className="num">¥{fmtNum(v)}</span> },
                         { title: '费+滑点', align: 'right' as const, render: (_: any, r: any) => <span className="num text-slate-400">¥{fmtNum((r.commission || 0) + (r.stamp_duty || 0) + (r.transfer_fee || 0) + (r.slippage_cost || 0))}</span> },
@@ -278,34 +319,52 @@ export const PaperReviewPage: React.FC = () => {
             {
               key: 'review',
               label: `周度复盘与偏差归因 (${reviews.length})`,
-              children: latestReview ? (
+              children: activeReview ? (
                 <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs text-slate-400">
+                      复盘周期: <span className="num text-slate-200">{activeReview.week_start} ~ {activeReview.week_end}</span> · 激活模型:{' '}
+                      <span className="num text-sky-400">{activeReview.model_version_id || '-'}</span>
+                    </div>
+                    {reviews.length > 1 && (
+                      <Select
+                        size="small"
+                        value={activeReview.review_id}
+                        onChange={setSelectedReviewId}
+                        style={{ width: 270 }}
+                        options={reviews.map((r) => ({
+                          value: r.review_id,
+                          label: `${r.week_start} ~ ${r.week_end} · 实盘 ${fmtPct(r.paper_return)}`,
+                        }))}
+                      />
+                    )}
+                  </div>
                   <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
                     <div className="p-3 rounded bg-[#0F1624] border border-slate-800">
                       <div className="text-[11px] text-slate-400">模拟实盘周期收益</div>
-                      <div className={`num text-lg font-bold ${aShareColor(latestReview.paper_return)}`}>{fmtPct(latestReview.paper_return)}</div>
+                      <div className={`num text-lg font-bold ${aShareColor(activeReview.paper_return)}`}>{fmtPct(activeReview.paper_return)}</div>
                     </div>
                     <div className="p-3 rounded bg-[#0F1624] border border-slate-800">
                       <div className="text-[11px] text-slate-400">理论回测同期收益</div>
-                      <div className={`num text-lg font-bold ${aShareColor(latestReview.theory_bt_return)}`}>{fmtPct(latestReview.theory_bt_return)}</div>
+                      <div className={`num text-lg font-bold ${aShareColor(activeReview.theory_bt_return)}`}>{fmtPct(activeReview.theory_bt_return)}</div>
                     </div>
                     <div className="p-3 rounded bg-[#0F1624] border border-slate-800">
                       <div className="text-[11px] text-slate-400">实盘-回测跟踪误差</div>
-                      <div className={`num text-lg font-bold ${aShareColor(latestReview.tracking_error)}`}>{fmtPct(latestReview.tracking_error)}</div>
+                      <div className={`num text-lg font-bold ${aShareColor(activeReview.tracking_error)}`}>{fmtPct(activeReview.tracking_error)}</div>
                     </div>
                     <div className="p-3 rounded bg-[#0F1624] border border-slate-800">
                       <div className="text-[11px] text-slate-400">累计滑点损耗</div>
-                      <div className="num text-lg font-bold text-amber-400">{fmtPct(latestReview.slippage_drag)}</div>
+                      <div className="num text-lg font-bold text-amber-400">{fmtPct(activeReview.slippage_drag)}</div>
                     </div>
                     <div className="p-3 rounded bg-[#0F1624] border border-slate-800">
                       <div className="text-[11px] text-slate-400">涨跌停漏单影响</div>
-                      <div className="num text-lg font-bold text-slate-200">{fmtPct(latestReview.missed_fill_impact)}</div>
+                      <div className="num text-lg font-bold text-slate-200">{fmtPct(activeReview.missed_fill_impact)}</div>
                     </div>
                   </div>
 
                   <div className="space-y-2">
                     <div className="text-sm font-semibold text-slate-200">系统迭代优化建议</div>
-                    {latestReview.optimization_advice.map((adv, idx) => (
+                    {(activeReview.optimization_advice || []).map((adv, idx) => (
                       <Alert
                         key={idx}
                         type={adv.severity === 'HIGH' ? 'error' : adv.severity === 'MEDIUM' ? 'warning' : 'success'}
@@ -318,18 +377,18 @@ export const PaperReviewPage: React.FC = () => {
 
                   <div>
                     <div className="text-sm font-semibold text-slate-200 mb-2">
-                      近 20 日因子 IC 衰减预警列表 ({latestReview.decayed_factors.length})
+                      近 20 日因子 IC 衰减预警列表 ({(activeReview.decayed_factors || []).length})
                     </div>
                     <Table
                       rowKey="factor_name"
                       size="small"
                       pagination={false}
-                      dataSource={latestReview.decayed_factors}
+                      dataSource={activeReview.decayed_factors || []}
                       columns={[
                         { title: '因子', render: (_: any, r: any) => <span>{r.label} <span className="num text-xs text-slate-400">({r.factor_name})</span></span> },
                         { title: '维度', dataIndex: 'dimension', render: (v: string) => <Tag color="geekblue">{v}</Tag> },
-                        { title: '历史 RankIC', dataIndex: 'hist_rank_ic', align: 'right' as const, render: (v: number) => <span className={`num ${aShareColor(v)}`}>{v.toFixed(4)}</span> },
-                        { title: '近20日 RankIC', dataIndex: 'recent_20d_rank_ic', align: 'right' as const, render: (v: number) => <span className={`num font-bold ${aShareColor(v)}`}>{v.toFixed(4)}</span> },
+                        { title: '历史 RankIC', dataIndex: 'hist_rank_ic', align: 'right' as const, render: (v: number) => <span className={`num ${aShareColor(v)}`}>{safeFixed(v, 4)}</span> },
+                        { title: '近20日 RankIC', dataIndex: 'recent_20d_rank_ic', align: 'right' as const, render: (v: number) => <span className={`num font-bold ${aShareColor(v)}`}>{safeFixed(v, 4)}</span> },
                         { title: '状态', dataIndex: 'decay_status', render: (v: string) => <Tag color={v === 'REVERSED' ? 'error' : 'warning'}>{v}</Tag> },
                       ]}
                       locale={{ emptyText: '近 20 日暂无显著衰减或反转因子' }}
@@ -347,17 +406,18 @@ export const PaperReviewPage: React.FC = () => {
                 <div className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded bg-[#0F1624] border border-slate-800">
                     <div className="text-xs text-slate-300">
-                      一键滚动重训将严格执行 <b>Purged Walk-Forward (10日标签 · Embargo ≥ 10日 · 6-Seed Bagging)</b> 并落盘新版本快照，支持随时无损回滚至任意历史版本。
+                      一键滚动重训默认严格执行 <b>V5-P10 42 因子异构多周期 (LGB 10/20/40d + Ridge · 10 日标签后隔离 · 3 错峰日历)</b> 并落盘新版本快照，支持随时无损回滚至任意历史版本。
                     </div>
                     <div className="flex items-center gap-2">
                       <Select
                         size="small"
                         value={retrainMode}
                         onChange={setRetrainMode}
-                        style={{ width: 175 }}
+                        style={{ width: 220 }}
                         options={[
-                          { value: 'regression', label: 'Huber 回归 (推荐)' },
-                          { value: 'lambdarank', label: 'LambdaRank 排序' },
+                          { value: 'v5_hetero', label: 'V5 42因子异构多周期 (推荐)' },
+                          { value: 'regression', label: 'V3 Huber 回归 (20因子对照)' },
+                          { value: 'lambdarank', label: 'LambdaRank 排序 (对照)' },
                         ]}
                       />
                       <Button
@@ -368,7 +428,12 @@ export const PaperReviewPage: React.FC = () => {
                         disabled={paperTask.isRunning && paperTask.runningKind !== 'model_retrain'}
                         onClick={() =>
                           runAsyncAction(() =>
-                            api.retrainModelAsync(retrainMode, `工作台一键滚动重训 (${retrainMode} · 6-Seed Bagging)`)
+                            api.retrainModelAsync(
+                              retrainMode,
+                              retrainMode === 'v5_hetero'
+                                ? '工作台一键滚动重训 (V5-P10 42因子异构 · 10日严格隔离)'
+                                : `工作台一键滚动重训 (${retrainMode} · 6-Seed Bagging)`
+                            )
                           )
                         }
                       >
@@ -395,8 +460,8 @@ export const PaperReviewPage: React.FC = () => {
                       { title: '模式', dataIndex: 'model_type', render: (v: string) => <Tag color="purple">{v}</Tag> },
                       { title: '训练窗口', render: (_: any, r: ModelVersionItem) => <span className="num text-xs">{r.train_start} ~ {r.train_end}</span> },
                       { title: 'Embargo', dataIndex: 'embargo_days', render: (v: number) => <Tag color="cyan">{v}日</Tag> },
-                      { title: '样本外 RankIC', dataIndex: 'oos_rank_ic', align: 'right' as const, render: (v: number) => <span className={`num font-semibold ${aShareColor(v)}`}>{v.toFixed(4)}</span> },
-                      { title: '样本外 ICIR', dataIndex: 'oos_icir', align: 'right' as const, render: (v: number) => <span className="num">{v.toFixed(3)}</span> },
+                      { title: '样本外 RankIC', dataIndex: 'oos_rank_ic', align: 'right' as const, render: (v: number) => <span className={`num font-semibold ${aShareColor(v)}`}>{safeFixed(v, 4)}</span> },
+                      { title: '样本外 ICIR', dataIndex: 'oos_icir', align: 'right' as const, render: (v: number) => <span className="num">{safeFixed(v, 3)}</span> },
                       { title: '备注', dataIndex: 'notes', className: 'text-xs text-slate-400' },
                       {
                         title: '操作',

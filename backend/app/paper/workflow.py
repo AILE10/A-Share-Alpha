@@ -15,14 +15,14 @@ from datetime import datetime, timedelta
 import pandas as pd
 
 from app.api.ws_manager import ws_manager
-from app.core.calendar import now_cn, today_cn
+from app.core.calendar import is_market_open_on, now_cn, today_cn
 from app.core.task_manager import action_task_manager
 from app.db.duckdb_client import DuckDBClient, get_duckdb
 from app.db.models import (
     DailyWorkflowRun,
     PaperNavDaily,
     PaperOrder,
-    SignalRecommendation,
+    TrancheState,
     WeeklyReview,
 )
 from app.db.sqlite_client import SQLiteDatabase, get_sqlite_db
@@ -55,7 +55,7 @@ WORKFLOW_STEP_SPECS: list[dict] = [
         "order": 3,
         "schedule_label": "14:40",
         "title": "14:40 选股与调仓",
-        "short_desc": "重算 6-Seed 模型推荐清单，经前置风控校验后自动先卖后买",
+        "short_desc": "重算 V5-P10 42因子异构与4批错峰清单，经前置风控校验后先卖后买",
         "action_kind": "paper_rebalance",
         "action_label": "立即调仓",
         "frequency": "DAILY",
@@ -65,7 +65,7 @@ WORKFLOW_STEP_SPECS: list[dict] = [
         "order": 4,
         "schedule_label": "15:30",
         "title": "收盘同步与净值记账",
-        "short_desc": "增量同步 4,111 股日线/指数/资金流，重算因子并记录当日净值",
+        "short_desc": "增量同步全市场日线/指数/资金流，重算因子并记录当日净值",
         "action_kind": "data_sync_incremental",
         "action_label": "收盘同步",
         "frequency": "DAILY",
@@ -219,13 +219,7 @@ class DailyWorkflowTracker:
         )
 
     def _is_trading_day(self, db: DuckDBClient, d) -> bool:
-        try:
-            val = db.query_scalar("SELECT is_open FROM trade_calendar WHERE trade_date = ?", [d])
-            if val is not None:
-                return bool(val)
-        except Exception:  # noqa: BLE001
-            pass
-        return d.weekday() < 5
+        return is_market_open_on(db, d)
 
     def _resolve_current_stage(self, now_dt: datetime, is_trading_day: bool) -> tuple[str, str]:
         if not is_trading_day:
@@ -289,11 +283,9 @@ class DailyWorkflowTracker:
                 .filter(PaperOrder.created_at >= today_start)
                 .count()
             )
-            latest_sig = (
-                session.query(SignalRecommendation)
-                .filter(SignalRecommendation.trade_date == today_str)
-                .order_by(SignalRecommendation.generated_at.desc())
-                .first()
+            tranche_row = session.get(TrancheState, "default_paper")
+            rebalanced_today_tranche = bool(
+                tranche_row is not None and str(tranche_row.last_rotate_date or "") == today_str
             )
             today_nav = (
                 session.query(PaperNavDaily)
@@ -362,6 +354,10 @@ class DailyWorkflowTracker:
                 trigger_source = rec.trigger_source
                 time_label = _fmt_hhmmss(rec.finished_at or rec.started_at)
                 summary = rec.summary
+                # Guard against stale RUNNING records left behind by a crashed auto-job
+                if status == "RUNNING" and rec.updated_at is not None and (_now_naive_cn() - rec.updated_at).total_seconds() > 1800:
+                    status = "FAILED"
+                    summary = "任务长时间无响应或已中断，可点击右侧按钮重试"
                 pct = 1.0 if status == "DONE" else (0.5 if status == "RUNNING" else 0.0)
             else:
                 # Reconcile genuine persisted evidence if backend restarted mid-day
@@ -376,15 +372,14 @@ class DailyWorkflowTracker:
                     q_cnt = int(rt_snap.get("quoted_count") or 0)
                     summary = f"实时大盘 {reg_cn} ({exp_pct}%) · 已扫描 {q_cnt} 股"
                     pct = 1.0
-                elif sk == "rebalance_1440" and (today_orders_cnt > 0 or latest_sig is not None):
+                elif sk == "rebalance_1440" and (today_orders_cnt > 0 or rebalanced_today_tranche):
                     status = "DONE"
                     trigger_source = "AUTO"
-                    ts_ref = latest_sig.generated_at if latest_sig is not None else None
-                    time_label = _fmt_hhmmss(ts_ref)
+                    time_label = _fmt_hhmmss(tranche_row.updated_at if tranche_row else None)
                     summary = (
-                        f"今日已生成信号并执行 {today_orders_cnt} 笔委托"
+                        f"今日已完成调仓并执行 {today_orders_cnt} 笔委托"
                         if today_orders_cnt > 0
-                        else "今日已完成选股评估（当前防守空仓，未产生新买单）"
+                        else "今日已完成 4 批轮动评估（无需新增委托）"
                     )
                     pct = 1.0
                 elif sk == "post_market_sync" and today_bars_complete:

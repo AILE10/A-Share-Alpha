@@ -450,32 +450,56 @@ class TestRealDataBacktestIntegration:
         assert base.idx_close_5d_ago is not None and base.idx_close_5d_ago > 0
         assert base.csi300_cnt_19 == 19 and base.csi300_cnt_59 == 59
 
-        # Golden-Cross TopSafe asymmetric rules verification
-        assert classify_regime_point(7200, 7000, 6800, 0.52, 0.02, cfg) == ("OFFENSIVE", 0.98)
-        assert classify_regime_point(7000, 7050, 6800, 0.44, 0.00, cfg) == ("NEUTRAL", 0.75)  # >= MA20*0.985
-        assert classify_regime_point(6880, 7050, 6800, 0.44, -0.02, cfg) == ("NEUTRAL", 0.45)  # top break < MA20*0.985
-        assert classify_regime_point(6600, 6500, 6800, 0.45, 0.02, cfg) == ("NEUTRAL", 0.30)  # death-cross bounce
-        assert classify_regime_point(6200, 6500, 6800, 0.22, -0.03, cfg) == ("DEFENSIVE", 0.0)  # deep bear 0% cash
-        assert classify_regime_point(6200, 6500, 6800, 0.30, -0.02, cfg) == ("DEFENSIVE", 0.10)  # regular bear 10%
-
-        # Dual-Index "二八分化" Large-Cap Rescue (Champion V3: D2_Dual_Rescue60_Cap70) verification
-        # 1) CSI1000 weak (10% / 30%) & non-crash, while CSI300 bullish (>MA20 & >MA60) -> 60% LARGE_CAP_RESCUE (>=70% top-30% core)
+        # 1) Default V5-P10 Aggressive regime profile (v5_floor30: G5_BearOnly_Floor30) verification
+        assert cfg.regime_profile == "v5_floor30"
+        assert classify_regime_detail(
+            7200, 7000, 6800, 0.52, 0.02, cfg,
+            csi300_close=4100, csi300_ma20=4000, csi300_ma60=3900, csi300_ret_5d=0.01,
+        ) == ("OFFENSIVE", 0.98, "ALL_CAP", 0.0)
+        # V5 Bear-only gating: CSI1000 bear + CSI300 bull -> 80% LARGE_CAP_RESCUE (Top-25% core)
         assert classify_regime_detail(
             6200, 6500, 6800, 0.30, -0.02, cfg,
             csi300_close=4100, csi300_ma20=4000, csi300_ma60=3900, csi300_ret_5d=0.01,
-        ) == ("NEUTRAL", 0.60, "LARGE_CAP_RESCUE", 0.70)
-        # 2) Systemic crash veto: CSI300 5d drop <= -5% OR breadth < 18% -> rescue blocked, stays 0% ALL_CAP
+        ) == ("NEUTRAL", 0.80, "LARGE_CAP_RESCUE", 0.75)
+        # V5 Bear with CSI300 weak (no rescue) -> 30% DEFENSIVE floor (eliminates 0% cash trap)
         assert classify_regime_detail(
-            6200, 6500, 6800, 0.30, -0.02, cfg,
-            csi300_close=4100, csi300_ma20=4000, csi300_ma60=3900, csi300_ret_5d=-0.06,
-        ) == ("DEFENSIVE", 0.10, "ALL_CAP", 0.0)
+            6200, 6500, 6800, 0.22, -0.03, cfg,
+            csi300_close=3700, csi300_ma20=3900, csi300_ma60=4000, csi300_ret_5d=-0.03,
+        ) == ("DEFENSIVE", 0.30, "ALL_CAP", 0.0)
+        # V5 Structural bear-only gating (G5_BearOnly_Floor30): NO panic-bottom whipsaw dump when CSI300 > MA60!
         assert classify_regime_detail(
             6200, 6500, 6800, 0.15, -0.02, cfg,
             csi300_close=4100, csi300_ma20=4000, csi300_ma60=3900, csi300_ret_5d=0.01,
-        ) == ("DEFENSIVE", 0.0, "ALL_CAP", 0.0)
-        # 3) CSI1000 already strong bull -> never downgrades to rescue
+        ) == ("NEUTRAL", 0.80, "LARGE_CAP_RESCUE", 0.75)
+        # V5 Healthy bull / golden-cross / non-bear -> stays 98% OFFENSIVE ALL_CAP
         assert classify_regime_detail(
-            7200, 7000, 6800, 0.52, 0.02, cfg,
+            6900, 7050, 6800, 0.44, -0.01, cfg,
+            csi300_close=4100, csi300_ma20=4000, csi300_ma60=3900, csi300_ret_5d=0.00,
+        ) == ("OFFENSIVE", 0.98, "ALL_CAP", 0.0)
+
+        # 2) Legacy V3 Golden-Cross TopSafe + D2_Dual_Rescue60_Cap70 backward-compatibility verification
+        cfg_v3 = RegimeConfig(regime_profile="v3_legacy", dual_rescue_min_mcap_quantile=0.70)
+        assert classify_regime_point(7200, 7000, 6800, 0.52, 0.02, cfg_v3) == ("OFFENSIVE", 0.98)
+        assert classify_regime_point(7000, 7050, 6800, 0.44, 0.00, cfg_v3) == ("NEUTRAL", 0.75)  # >= MA20*0.985
+        assert classify_regime_point(6880, 7050, 6800, 0.44, -0.02, cfg_v3) == ("NEUTRAL", 0.45)  # top break < MA20*0.985
+        assert classify_regime_point(6600, 6500, 6800, 0.45, 0.02, cfg_v3) == ("NEUTRAL", 0.30)  # death-cross bounce
+        assert classify_regime_point(6200, 6500, 6800, 0.22, -0.03, cfg_v3) == ("DEFENSIVE", 0.0)  # deep bear 0% cash
+        assert classify_regime_point(6200, 6500, 6800, 0.30, -0.02, cfg_v3) == ("DEFENSIVE", 0.10)  # regular bear 10%
+
+        assert classify_regime_detail(
+            6200, 6500, 6800, 0.30, -0.02, cfg_v3,
+            csi300_close=4100, csi300_ma20=4000, csi300_ma60=3900, csi300_ret_5d=0.01,
+        ) == ("NEUTRAL", 0.60, "LARGE_CAP_RESCUE", 0.70)
+        assert classify_regime_detail(
+            6200, 6500, 6800, 0.30, -0.02, cfg_v3,
+            csi300_close=4100, csi300_ma20=4000, csi300_ma60=3900, csi300_ret_5d=-0.06,
+        ) == ("DEFENSIVE", 0.10, "ALL_CAP", 0.0)
+        assert classify_regime_detail(
+            6200, 6500, 6800, 0.15, -0.02, cfg_v3,
+            csi300_close=4100, csi300_ma20=4000, csi300_ma60=3900, csi300_ret_5d=0.01,
+        ) == ("DEFENSIVE", 0.0, "ALL_CAP", 0.0)
+        assert classify_regime_detail(
+            7200, 7000, 6800, 0.52, 0.02, cfg_v3,
             csi300_close=4100, csi300_ma20=4000, csi300_ma60=3900, csi300_ret_5d=0.01,
         ) == ("OFFENSIVE", 0.98, "ALL_CAP", 0.0)
 
@@ -538,11 +562,18 @@ class TestRealDataBacktestIntegration:
         base_z = (base_scores - base_scores.mean()) / base_scores.std()
         assert np.corrcoef((tilted - base_z).to_numpy(), mom_comb.to_numpy())[0, 1] > 0.99
 
-        # 3) BacktestConfig defaults expose verified Champion V2 Dual-Anchor parameters
+        # 3) BacktestConfig defaults expose verified Champion V5-P10 Aggressive parameters
         cfg = BacktestConfig()
+        assert cfg.holding_mode == "tranche"
+        assert cfg.n_tranches == 4
+        assert cfg.tranche_step_days == 5
         assert cfg.target_holdings == 15
-        assert cfg.buffer_rank == 45
-        assert cfg.weight_method == "equal_weight"
+        assert cfg.buffer_rank == 35
+        assert cfg.weight_method == "score_inv_vol"
+        assert cfg.max_vol_pct == pytest.approx(0.75)
+        assert cfg.score_alpha == pytest.approx(0.5)
+        assert cfg.inv_vol_beta == pytest.approx(1.0)
+        assert cfg.equity_budget_scale == pytest.approx(1.0)
         assert cfg.bull_mom_h120_weight == pytest.approx(0.25)
         assert cfg.bull_mom_ret20_weight == pytest.approx(0.0)
         assert cfg.non_bull_dl250_weight == pytest.approx(0.10)
@@ -705,13 +736,21 @@ class TestRealDataBacktestIntegration:
         )
         start_d = panel.dates[-25]
 
-        # E6: Pure 60% LARGE_CAP_RESCUE with N=15 (tw=4.0% <= add_tol=4.0%) MUST buy brand-new stocks!
+        # E6: Pure 60% LARGE_CAP_RESCUE with N=15 (tw=4.0% <= add_tol=4.0%) MUST buy brand-new stocks in dynamic mode!
         reg_rescue = pd.DataFrame(
             {"regime": "NEUTRAL", "target_exposure": 0.60, "style_mode": "LARGE_CAP_RESCUE", "min_mcap_quantile": 0.70},
             index=panel.dates,
         )
         bt_rescue = AShareBacktestEngine(
-            BacktestConfig(target_holdings=15, weight_method="equal_weight", enable_technical_filter=False, bull_mom_h120_weight=0.0, non_bull_dl250_weight=0.0, non_bull_bp250_weight=0.0)
+            BacktestConfig(
+                holding_mode="dynamic",
+                target_holdings=15,
+                weight_method="equal_weight",
+                enable_technical_filter=False,
+                bull_mom_h120_weight=0.0,
+                non_bull_dl250_weight=0.0,
+                non_bull_bp250_weight=0.0,
+            )
         ).run(panel, scores_df, elig_df, tech_r, reg_rescue, start_date=start_d)
         assert any(t["side"] == "BUY" for t in bt_rescue.trades), "Champion V3 E6 failed: 60% LARGE_CAP_RESCUE blocked new entries!"
 
@@ -721,10 +760,291 @@ class TestRealDataBacktestIntegration:
             index=panel.dates,
         )
         bt_n75_block = AShareBacktestEngine(
-            BacktestConfig(target_holdings=15, weight_method="equal_weight", block_new_entry_bull_hold=True, enable_technical_filter=False)
+            BacktestConfig(
+                holding_mode="dynamic",
+                target_holdings=15,
+                weight_method="equal_weight",
+                block_new_entry_bull_hold=True,
+                enable_technical_filter=False,
+            )
         ).run(panel, scores_df, elig_df, tech_r, reg_n75, start_date=start_d)
         assert len([t for t in bt_n75_block.trades if t["side"] == "BUY"]) == 0
         bt_n75_allow = AShareBacktestEngine(
-            BacktestConfig(target_holdings=15, weight_method="equal_weight", block_new_entry_bull_hold=False, enable_technical_filter=False)
+            BacktestConfig(
+                holding_mode="dynamic",
+                target_holdings=15,
+                weight_method="equal_weight",
+                block_new_entry_bull_hold=False,
+                enable_technical_filter=False,
+            )
         ).run(panel, scores_df, elig_df, tech_r, reg_n75, start_date=start_d)
         assert len([t for t in bt_n75_allow.trades if t["side"] == "BUY"]) > 0
+
+
+# --------------------------------------------------------------------------- V5-P10 Aggressive production tests
+class TestV5P10ProductionPipeline:
+    def test_v5_42_features_zero_lookahead_and_shape(self, factor_run):
+        from app.core.constants import V5_FEATURE_NAMES, V5_STYLE_FEATURE_NAMES
+        from app.factors.v5_features import build_v5_features
+
+        panel = factor_run.panel
+        elig = factor_run.universe.eligible
+        cut = panel.dates[-20]
+
+        full_v5 = build_v5_features(panel, elig, std_base=factor_run.std)
+        assert len(full_v5.features_42) == 42
+        assert list(full_v5.features_42.keys()) == list(V5_FEATURE_NAMES)
+        assert set(V5_STYLE_FEATURE_NAMES).issubset(set(full_v5.raw_style_z.keys()))
+        assert {"raw_z_div_yield", "raw_z_qv", "raw_z_sharpe60", "raw_z_high250"}.issubset(set(full_v5.raw_style_z.keys()))
+        assert full_v5.vol20_ann.shape == panel.close.shape
+        assert full_v5.vol20_pct.shape == panel.close.shape
+
+        # Strict causal zero look-ahead check on truncated panel at date `cut`
+        trunc_panel = panel.slice_until(cut)
+        trunc_std = {k: v.loc[:cut] for k, v in factor_run.std.items()}
+        trunc_v5 = build_v5_features(trunc_panel, elig.loc[:cut], std_base=trunc_std)
+        for fname in V5_FEATURE_NAMES:
+            s_full = full_v5.features_42[fname].loc[cut]
+            s_trunc = trunc_v5.features_42[fname].loc[cut]
+            diff = (s_full - s_trunc).abs().max()
+            if pd.notna(diff):
+                assert float(diff) < 1e-10, f"V5 look-ahead detected in {fname}: max_diff={diff}"
+        pd.testing.assert_series_equal(full_v5.vol20_ann.loc[cut], trunc_v5.vol20_ann.loc[cut], check_names=False)
+        pd.testing.assert_series_equal(full_v5.vol20_pct.loc[cut], trunc_v5.vol20_pct.loc[cut], check_names=False)
+
+    def test_v5_tranche_engine_casino_filter_score_inv_vol_and_l3_rescue(self, factor_run):
+        from app.factors.v5_features import build_v5_features
+        from app.strategy.regime import apply_l3_rescue_routing, compute_l3_rescue_scores
+
+        panel = factor_run.panel
+        elig = factor_run.universe.eligible
+        v5_b = build_v5_features(panel, elig, std_base=factor_run.std)
+        tech = compute_technical_signals(panel)
+        reg = compute_market_regime(panel)
+        # Synthesize clean deterministic cross-sectional scores from causal factor
+        scores = v5_b.features_42["amihud_20d"].fillna(0.0)
+
+        # 1) Verify L3_DivQualTrend routing replaces scores ONLY on LARGE_CAP_RESCUE days
+        cut = panel.dates[-5]
+        l3_df = compute_l3_rescue_scores(v5_b.raw_style_z, panel.dates, panel.codes)
+        assert l3_df.shape == scores.shape
+        reg_all_cap = reg.copy()
+        reg_all_cap["style_mode"] = "ALL_CAP"
+        pd.testing.assert_frame_equal(apply_l3_rescue_routing(scores, reg_all_cap, v5_b.raw_style_z), scores)
+        reg_mixed = reg_all_cap.copy()
+        reg_mixed.loc[cut, "style_mode"] = "LARGE_CAP_RESCUE"
+        routed_df = apply_l3_rescue_routing(scores, reg_mixed, v5_b.raw_style_z)
+        pd.testing.assert_series_equal(routed_df.loc[panel.dates[-6]], scores.loc[panel.dates[-6]], check_dtype=False)
+        assert not np.allclose(routed_df.loc[cut].fillna(0.0).to_numpy(), scores.loc[cut].fillna(0.0).to_numpy())
+        base_row = scores.loc[cut]
+
+        # 2) Verify Score x InvVol weighting respects hard 12% single & 25% industry caps
+        inds = panel.industry_of()
+        ret_hist = panel.returns.iloc[-60:]
+        sel = [c for c in panel.codes if bool(elig.loc[cut, c])][:15]
+        w = solve_portfolio_weights(
+            sel,
+            ret_hist,
+            inds,
+            target_exposure=0.98,
+            config=PortfolioConfig(
+                target_holdings=15,
+                max_single_weight=0.12,
+                max_industry_weight=0.25,
+                weight_method="score_inv_vol",
+                score_alpha=0.5,
+                inv_vol_beta=1.0,
+            ),
+            scores_map=base_row.dropna().to_dict(),
+            vol20_map=v5_b.vol20_ann.loc[cut].dropna().to_dict(),
+        )
+        assert len(w) > 0
+        assert sum(w.values()) <= 0.98 + 1e-5
+        assert all(wt <= 0.12 + 1e-5 for wt in w.values())
+        ind_sums: dict[str, float] = {}
+        for c, wt in w.items():
+            ind_sums[str(inds.get(c, "未知"))] = ind_sums.get(str(inds.get(c, "未知")), 0.0) + wt
+        assert all(v <= 0.25 + 1e-5 for v in ind_sums.values())
+
+        # 3) Run full V5 4x5d tranche engine on real DuckDB slice with CasinoFilter & 100-share lots
+        bt_100 = AShareBacktestEngine(
+            BacktestConfig(
+                holding_mode="tranche",
+                n_tranches=4,
+                tranche_step_days=5,
+                target_holdings=12,
+                buffer_rank=30,
+                weight_method="score_inv_vol",
+                max_vol_pct=0.75,
+                equity_budget_scale=1.0,
+            )
+        ).run(
+            panel,
+            scores,
+            elig,
+            tech,
+            reg,
+            start_date=panel.dates[-80],
+            raw_style_z=v5_b.raw_style_z,
+            vol20_ann=v5_b.vol20_ann,
+            vol20_pct=v5_b.vol20_pct,
+        )
+        assert len(bt_100.equity_curve) >= 40
+        assert len(bt_100.trades) > 0
+        assert bt_100.metrics["holding_mode"] == "tranche"
+        assert bt_100.metrics["weight_method"] == "score_inv_vol"
+        for tr in bt_100.trades:
+            if tr["side"] == "BUY":
+                assert tr["qty"] % 100 == 0 and tr["qty"] >= 100
+
+        # 4) Strict CasinoFilter entry check under constant 98% exposure & ample cash (no lot-size deferral):
+        # every brand-new entry MUST satisfy vol20_pct <= 0.75 on its signal date!
+        reg_const = reg.copy()
+        reg_const["regime"] = "OFFENSIVE"
+        reg_const["target_exposure"] = 0.98
+        reg_const["style_mode"] = "ALL_CAP"
+        reg_const["min_mcap_quantile"] = 0.0
+        bt_cf = AShareBacktestEngine(
+            BacktestConfig(
+                initial_cash=10_000_000.0,
+                holding_mode="tranche",
+                n_tranches=4,
+                tranche_step_days=5,
+                target_holdings=12,
+                buffer_rank=30,
+                weight_method="score_inv_vol",
+                max_vol_pct=0.75,
+                equity_budget_scale=1.0,
+            )
+        ).run(
+            panel,
+            scores,
+            elig,
+            tech,
+            reg_const,
+            start_date=panel.dates[-80],
+            raw_style_z=v5_b.raw_style_z,
+            vol20_ann=v5_b.vol20_ann,
+            vol20_pct=v5_b.vol20_pct,
+        )
+        live_qty: dict[str, int] = {}
+        n_new_entries = 0
+        for tr in bt_cf.trades:
+            code = tr["ts_code"]
+            if tr["side"] == "BUY":
+                assert tr["qty"] % 100 == 0 and tr["qty"] >= 100
+                if live_qty.get(code, 0) == 0:
+                    n_new_entries += 1
+                    sig_d = pd.Timestamp(tr["trade_date"])
+                    idx_pos = panel.dates.get_loc(sig_d)
+                    if idx_pos > 0:
+                        prev_d = panel.dates[idx_pos - 1]
+                        vp = v5_b.vol20_pct.loc[prev_d, code]
+                        if pd.notna(vp):
+                            assert float(vp) <= 0.75 + 1e-9
+                live_qty[code] = live_qty.get(code, 0) + int(tr["qty"])
+            else:
+                live_qty[code] = max(0, live_qty.get(code, 0) - int(tr["qty"]))
+        assert n_new_entries > 0
+
+    def test_v5_hetero_staggered_embargo_shap_and_paper_tranche_roundtrip(
+        self, tmp_path, real_db, sample_codes, factor_run
+    ):
+        from app.db.models import TrancheState
+        from app.db.sqlite_client import SQLiteDatabase
+        from app.factors.v5_features import build_v5_features
+        from app.ml.model_registry import ModelRegistry
+        from app.ml.v5_ensemble import V5HeteroConfig, V5HeteroEnsembleModel, V5HeteroScorer
+        from app.paper.recommender import RecommendationEngine
+        from app.paper.service import PaperTradingService
+
+        # 1) Embargo guard (< 5 days MUST raise LookAheadBiasError)
+        with pytest.raises(LookAheadBiasError):
+            V5HeteroConfig(embargo_days=4)
+
+        # 2) Fast V5HeteroScorer walk-forward check on real DuckDB sample (embargo >= 10, zero pre-OOS leakage)
+        v5_b = build_v5_features(factor_run.panel, factor_run.universe.eligible, std_base=factor_run.std)
+        cfg = V5HeteroConfig(
+            embargo_days=10,
+            fast_train_window=252,
+            ridge20_train_window=252,
+            slow_train_window=252,
+            test_window=252,
+            n_estimators=20,
+            calendars=((0, (7,)),),
+            prod_seeds=(7,),
+        )
+        ml = V5HeteroScorer(cfg).run_walk_forward(
+            panel=factor_run.panel,
+            features_42=v5_b.features_42,
+            eligible=factor_run.universe.eligible,
+            adaptive=True,
+        )
+        assert isinstance(ml.latest_booster, V5HeteroEnsembleModel)
+        assert len(ml.folds) >= 1
+        assert all(f["embargo_days"] >= 10 for f in ml.folds)
+        first_oos = pd.Timestamp(ml.folds[0]["test_start"])
+        assert ml.oos_scores.loc[ml.oos_scores.index < first_oos].isna().all().all()
+        assert ml.oos_scores.notna().sum().sum() > 0
+
+        # 3) ModelRegistry save/reload roundtrip preserves identical V5 predictions & exact additive SHAP
+        sqlite = SQLiteDatabase(tmp_path / "v5_reg.db")
+        try:
+            reg = ModelRegistry(sqlite_db=sqlite, models_dir=tmp_path / "models")
+            saved = reg.save_version(ml, model_type="v5_hetero", embargo_days=10, activate=True, notes="v5 test")
+            loaded, meta = reg.load_active_booster()
+            assert meta["version_id"] == saved["version_id"]
+            assert isinstance(loaded, V5HeteroEnsembleModel)
+
+            last_dt = factor_run.panel.dates[-1]
+            from app.ml.lgbm_scorer import build_ml_dataset
+
+            latest_df = build_ml_dataset(
+                v5_b.features_42,
+                factor_run.universe.eligible,
+                fwd_excess=None,
+                feature_names=cfg.feature_names,
+                dates_filter=pd.DatetimeIndex([last_dt]),
+            )
+            s1, sh1 = ml.latest_booster.predict_df_with_shap(latest_df)
+            s2, sh2 = loaded.predict_df_with_shap(latest_df)
+            np.testing.assert_allclose(s1, s2, atol=1e-6)
+            np.testing.assert_allclose(sh1.to_numpy(), sh2.to_numpy(), atol=1e-6)
+            assert sh1.shape[1] == 42
+
+            # 4) RecommendationEngine with V5 model: idempotent read-only signal refresh vs committed rebalance
+            rec_engine = RecommendationEngine(duckdb_client=real_db, sqlite_db=sqlite, registry=reg)
+            b_ro = rec_engine.generate(
+                codes=sample_codes,
+                persist=True,
+                broadcast=False,
+                refresh_realtime_regime=False,
+                factor_run=factor_run,
+                commit_tranche=False,
+            )
+            assert len(b_ro.recommendations) > 0
+            assert len(b_ro.recommendations[0]["top_factors"]) >= 3
+            assert all(r["suggested_weight"] <= 0.12 + 1e-5 for r in b_ro.recommendations)
+            with sqlite.session_scope() as session:
+                assert session.query(TrancheState).count() == 0  # read-only refresh never mutates tranche state!
+
+            b_commit = rec_engine.generate(
+                codes=sample_codes,
+                persist=True,
+                broadcast=False,
+                refresh_realtime_regime=False,
+                factor_run=factor_run,
+                commit_tranche=True,
+            )
+            assert len(b_commit.recommendations) > 0
+            with sqlite.session_scope() as session:
+                assert session.query(TrancheState).count() == 1
+
+            # 5) Paper account reset clears TrancheState cleanly
+            paper_svc = PaperTradingService(duckdb_client=real_db, sqlite_db=sqlite)
+            reset_res = paper_svc.reset_account(initial_cash=500_000.0)
+            assert reset_res["ok"] is True
+            with sqlite.session_scope() as session:
+                assert session.query(TrancheState).count() == 0
+        finally:
+            sqlite.close()

@@ -44,6 +44,7 @@ class MarketPanel:
     fundamentals: dict[str, pd.DataFrame] = field(default_factory=dict)
     split_mult: pd.DataFrame | None = None
     cash_div: pd.DataFrame | None = None
+    circ_mv: pd.DataFrame | None = None
     _cache: dict = field(default_factory=dict, repr=False, compare=False)
 
     # backward-adjusted prices (lazily cached; 100% read-only & deterministic)
@@ -119,6 +120,7 @@ class MarketPanel:
             fundamentals={k: cut(v) for k, v in self.fundamentals.items()},
             split_mult=cut(self.split_mult),
             cash_div=cut(self.cash_div),
+            circ_mv=cut(self.circ_mv),
         )
 
 
@@ -174,20 +176,30 @@ def _scatter_columns(
     return out
 
 
-def load_pit_fundamentals(db: DuckDBClient, codes: list[str], start: date, end: date) -> pd.DataFrame:
+def load_pit_fundamentals(
+    db: DuckDBClient,
+    codes: list[str] | None,
+    start: date,
+    end: date,
+) -> pd.DataFrame:
     """Point-in-time fundamentals via DuckDB ASOF JOIN on the REAL announcement date.
 
     Strict inequality `trade_date > ann_date`: a report announced on day t (often after close)
     is first usable on the next trading day -> zero look-ahead (guardrail #3). end_date is
     never used for alignment.
     """
-    if not codes:
+    if codes is not None and not codes:
         return pd.DataFrame(columns=["ts_code", "trade_date", "roe_ttm", "np_yoy_q", "ann_date", "end_date"])
-    code_list = ",".join(f"'{c}'" for c in codes)
+    if codes is None:
+        code_filter = ""
+        params: list = [start, end]
+    else:
+        code_filter = "ts_code IN (SELECT UNNEST(?)) AND "
+        params = [list(codes), start, end]
     sql = f"""
         WITH b AS (
             SELECT ts_code, trade_date FROM daily_bars
-            WHERE ts_code IN ({code_list}) AND trade_date BETWEEN ? AND ?
+            WHERE {code_filter}trade_date BETWEEN ? AND ?
         ),
         f_dedup AS (
             SELECT ts_code, ann_date, end_date, roe_ttm, np_yoy_q
@@ -204,7 +216,7 @@ def load_pit_fundamentals(db: DuckDBClient, codes: list[str], start: date, end: 
           ON b.ts_code = f.ts_code AND b.trade_date > f.ann_date
         ORDER BY b.ts_code, b.trade_date
     """
-    return db.query_df(sql, [start, end])
+    return db.query_df(sql, params)
 
 
 def load_market_panel(
@@ -216,7 +228,8 @@ def load_market_panel(
     db = db or get_duckdb()
     where, params = ["1=1"], []
     if codes:
-        where.append("ts_code IN (" + ",".join(f"'{c}'" for c in codes) + ")")
+        where.append("ts_code IN (SELECT UNNEST(?))")
+        params.append(list(codes))
     if start:
         where.append("trade_date >= ?")
         params.append(start)
@@ -245,11 +258,12 @@ def load_market_panel(
     col_idx = bars["ts_code"].map(code_to_col).to_numpy(dtype=np.intp)
 
     num_cols = ["open", "high", "low", "close", "pre_close", "volume", "amount", "turnover_rate",
-                "adj_factor", "pe_ttm", "pb", "total_mv", "limit_up", "limit_down"]
+                "adj_factor", "pe_ttm", "pb", "total_mv", "circ_mv", "limit_up", "limit_down"]
     piv: dict[str, pd.DataFrame] = {}
     for c in num_cols:
         mat = np.full((n_dates, n_codes), np.nan, dtype=np.float64)
-        mat[row_idx, col_idx] = _to_float64(bars[c])
+        if c in bars.columns:
+            mat[row_idx, col_idx] = _to_float64(bars[c])
         piv[c] = pd.DataFrame(mat, index=dates, columns=codes_sorted)
 
     st_mat = np.zeros((n_dates, n_codes), dtype=bool)
@@ -273,19 +287,28 @@ def load_market_panel(
             idx_bars[code] = idf.reindex(dates).ffill()
             idx_close[code] = idx_bars[code]["close"].astype(float)
 
-    basic = db.query_df("SELECT * FROM stock_basic WHERE ts_code IN (" + ",".join(f"'{c}'" for c in codes_sorted) + ")")
-
-    cf = db.query_df(
-        "SELECT ts_code, trade_date, main_net_inflow_ratio FROM capital_flow_daily WHERE status = 'OK' AND ts_code IN ("
-        + ",".join(f"'{c}'" for c in codes_sorted) + ")"
-    )
+    filter_codes = codes_sorted if codes is not None else None
+    if filter_codes is None:
+        basic = db.query_df("SELECT * FROM stock_basic")
+        cf = db.query_df(
+            "SELECT ts_code, trade_date, main_net_inflow_ratio FROM capital_flow_daily "
+            "WHERE status = 'OK' AND trade_date BETWEEN ? AND ?",
+            [dates[0].date(), dates[-1].date()],
+        )
+    else:
+        basic = db.query_df("SELECT * FROM stock_basic WHERE ts_code IN (SELECT UNNEST(?))", [filter_codes])
+        cf = db.query_df(
+            "SELECT ts_code, trade_date, main_net_inflow_ratio FROM capital_flow_daily "
+            "WHERE status = 'OK' AND trade_date BETWEEN ? AND ? AND ts_code IN (SELECT UNNEST(?))",
+            [dates[0].date(), dates[-1].date(), filter_codes],
+        )
     cf_wide = None
     if not cf.empty:
         cf_wide = _scatter_columns(
             cf, "trade_date", "ts_code", ["main_net_inflow_ratio"], dates, code_to_col, codes_sorted
         )["main_net_inflow_ratio"]
 
-    fund = load_pit_fundamentals(db, codes_sorted, dates[0].date(), dates[-1].date())
+    fund = load_pit_fundamentals(db, filter_codes, dates[0].date(), dates[-1].date())
     fundamentals: dict[str, pd.DataFrame] = {}
     if not fund.empty:
         fundamentals = _scatter_columns(
@@ -295,13 +318,18 @@ def load_market_panel(
     split_mult_df: pd.DataFrame | None = None
     cash_div_df: pd.DataFrame | None = None
     try:
-        ca = db.query_df(
-            "SELECT ts_code, ex_date, split_mult, cash_div FROM corporate_actions "
-            "WHERE ex_date BETWEEN ? AND ? AND ts_code IN ("
-            + ",".join(f"'{c}'" for c in codes_sorted)
-            + ")",
-            [dates[0].date(), dates[-1].date()],
-        )
+        if filter_codes is None:
+            ca = db.query_df(
+                "SELECT ts_code, ex_date, split_mult, cash_div FROM corporate_actions "
+                "WHERE ex_date BETWEEN ? AND ?",
+                [dates[0].date(), dates[-1].date()],
+            )
+        else:
+            ca = db.query_df(
+                "SELECT ts_code, ex_date, split_mult, cash_div FROM corporate_actions "
+                "WHERE ex_date BETWEEN ? AND ? AND ts_code IN (SELECT UNNEST(?))",
+                [dates[0].date(), dates[-1].date(), filter_codes],
+            )
         if not ca.empty:
             ca_piv = _scatter_columns(
                 ca,
@@ -329,6 +357,7 @@ def load_market_panel(
         index_close=idx_close, index_bars=idx_bars, basic=basic,
         capital_flow_ratio=cf_wide, fundamentals=fundamentals,
         split_mult=split_mult_df, cash_div=cash_div_df,
+        circ_mv=piv.get("circ_mv"),
     )
 
 

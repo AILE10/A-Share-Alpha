@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import json
 from datetime import date
+from typing import Annotated, Literal
 
 import numpy as np
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app.config import get_settings
-from app.core.constants import ALL_FACTOR_NAMES, FACTOR_META_MAP
+from app.core.constants import (
+    ALL_FACTOR_META_MAP,
+    ALL_FACTOR_NAMES,
+    V5_FEATURE_NAMES,
+    get_factor_meta,
+)
 from app.core.task_manager import action_task_manager
 from app.db.duckdb_client import get_duckdb
 from app.factors.service import FactorEngine, to_jsonable
@@ -20,7 +25,8 @@ router = APIRouter(prefix="/factors", tags=["Factor Lab"])
 
 
 class ComputeFactorsRequest(BaseModel):
-    horizon: int = 5
+    horizon: int = Field(default=20, ge=1, le=40)
+    include_v5: bool = True
     start_date: date | None = None
     end_date: date | None = None
 
@@ -30,26 +36,36 @@ def _sample_codes_or_all() -> list[str] | None:
     return None
 
 
+def _library_names(library: str) -> list[str]:
+    return list(V5_FEATURE_NAMES) if library == "v5_42" else list(ALL_FACTOR_NAMES)
+
+
+@router.get("/meta")
+def get_factors_metadata() -> dict:
+    """Return full Chinese metadata map for all V3 + V4/V5 42 factors."""
+    return to_jsonable({
+        "v3_20": list(ALL_FACTOR_NAMES),
+        "v5_42": list(V5_FEATURE_NAMES),
+        "meta": ALL_FACTOR_META_MAP,
+    })
+
+
 @router.get("/summary")
 def get_factors_summary(
-    horizon: int = Query(default=5, ge=1, le=20),
-    decay_window: int = Query(default=20, ge=5, le=60),
+    horizon: Annotated[int, Query(ge=1, le=40)] = 5,
+    decay_window: Annotated[int, Query(ge=5, le=60)] = 20,
+    library: Annotated[Literal["v3_20", "v5_42"], Query()] = "v3_20",
 ) -> dict:
+    """Fast read-only single-factor IC/ICIR summary (never blocks HTTP GET on full-market compute)."""
     db = get_duckdb()
+    target_names = _library_names(library)
     ic_df = db.query_df(
         "SELECT * FROM factor_ic_daily WHERE horizon = ? ORDER BY factor_name, trade_date", [horizon]
     )
-    if ic_df.empty:
-        # Build & persist once on demand from real DuckDB bars
-        eng = FactorEngine(db)
-        res = eng.build(codes=_sample_codes_or_all(), horizon=horizon)
-        eng.persist(res)
-        ic_df = db.query_df(
-            "SELECT * FROM factor_ic_daily WHERE horizon = ? ORDER BY factor_name, trade_date", [horizon]
-        )
+    needs_compute = ic_df.empty or (
+        library == "v5_42" and not set(target_names).intersection(set(ic_df["factor_name"].unique().tolist()))
+    )
 
-    # Check degradation flags over trailing 60 trading days in factor_values
-    # (matches free ~120d real capital-flow window without penalizing older history)
     deg_df = db.query_df(
         "WITH recent_dates AS ("
         "  SELECT DISTINCT trade_date FROM factor_values ORDER BY trade_date DESC LIMIT 60"
@@ -62,9 +78,9 @@ def get_factors_summary(
 
     periods_per_year = 252.0 / horizon
     items = []
-    for fname in ALL_FACTOR_NAMES:
-        grp = ic_df[ic_df["factor_name"] == fname].sort_values("trade_date")
-        meta = FACTOR_META_MAP.get(fname, {})
+    for fname in target_names:
+        grp = ic_df[ic_df["factor_name"] == fname].sort_values("trade_date") if not ic_df.empty else pd.DataFrame()
+        meta = get_factor_meta(fname)
         deg_ratio = float(deg_map.get(fname, 0.0))
         data_status = "DEGRADED_MISSING" if deg_ratio >= 0.99 else ("PARTIAL_DEGRADED" if deg_ratio > 0.30 else "OK")
         cov_60d = round(max(0.0, 1.0 - deg_ratio), 4)
@@ -102,7 +118,12 @@ def get_factors_summary(
         else:
             decay = "STABLE"
         ls_s = grp["ls_ret"].dropna()
-        ls_ann = float((1.0 + ls_s).prod() ** (periods_per_year / max(1, len(ls_s))) - 1.0) if len(ls_s) else np.nan
+        ls_prod = float((1.0 + ls_s).prod()) if len(ls_s) else np.nan
+        ls_ann = (
+            float(ls_prod ** (periods_per_year / max(1, len(ls_s))) - 1.0)
+            if (len(ls_s) and np.isfinite(ls_prod) and ls_prod > 0.0)
+            else np.nan
+        )
 
         items.append({
             "factor_name": fname,
@@ -123,30 +144,55 @@ def get_factors_summary(
         })
 
     items.sort(key=lambda x: abs(x["rank_icir"]) if x["rank_icir"] is not None and not np.isnan(x["rank_icir"]) else -1.0, reverse=True)
-    return to_jsonable({"horizon": horizon, "factors": items})
+    has_missing = any(x["n_periods"] == 0 for x in items)
+    return to_jsonable({
+        "horizon": horizon,
+        "library": library,
+        "needs_compute": bool(needs_compute or has_missing),
+        "factors": items,
+    })
 
 
 @router.get("/correlation")
-def get_factor_correlation() -> dict:
+def get_factor_correlation(library: Annotated[Literal["v3_20", "v5_42"], Query()] = "v3_20") -> dict:
+    """Compute cross-sectional Spearman correlation on SQL-sampled recent dates (80% less RAM/IO)."""
     db = get_duckdb()
-    # Compute cross-sectional Spearman correlation on sampled recent dates from persisted std_value
+    target_names = _library_names(library)
+    labels = [get_factor_meta(n)["label"] for n in target_names]
+
+    # Sample every 5th date within the trailing 60 persisted trading days inside DuckDB SQL!
     df = db.query_df(
-        "SELECT trade_date, ts_code, factor_name, std_value FROM factor_values "
-        "WHERE std_value IS NOT NULL"
+        """
+        WITH recent_dates AS (
+            SELECT trade_date, ROW_NUMBER() OVER (ORDER BY trade_date DESC) AS rn
+            FROM (SELECT DISTINCT trade_date FROM factor_values WHERE std_value IS NOT NULL) t
+            ORDER BY trade_date DESC
+            LIMIT 60
+        ),
+        sampled_dates AS (
+            SELECT trade_date FROM recent_dates WHERE (rn - 1) % 5 = 0
+        )
+        SELECT fv.trade_date, fv.ts_code, fv.factor_name, fv.std_value
+        FROM factor_values fv
+        JOIN sampled_dates sd ON fv.trade_date = sd.trade_date
+        WHERE fv.std_value IS NOT NULL
+        """
     )
     if df.empty:
-        return {"factors": ALL_FACTOR_NAMES, "labels": [FACTOR_META_MAP[n]["label"] for n in ALL_FACTOR_NAMES], "matrix": []}
+        return {"library": library, "factors": target_names, "labels": labels, "matrix": []}
 
-    dates = sorted(df["trade_date"].unique())[::5]
-    sub = df[df["trade_date"].isin(dates)]
-    k = len(ALL_FACTOR_NAMES)
+    df = df[df["factor_name"].isin(target_names)]
+    if df.empty:
+        return {"library": library, "factors": target_names, "labels": labels, "matrix": []}
+
+    k = len(target_names)
     acc = np.zeros((k, k), dtype=float)
     pcnt = np.zeros((k, k), dtype=float)
-    for _, grp in sub.groupby("trade_date"):
-        piv = grp.pivot(index="ts_code", columns="factor_name", values="std_value").reindex(columns=ALL_FACTOR_NAMES)
+    for _, grp in df.groupby("trade_date"):
+        piv = grp.pivot(index="ts_code", columns="factor_name", values="std_value").reindex(columns=target_names)
         if len(piv) < 10:
             continue
-        for col in ALL_FACTOR_NAMES:
+        for col in target_names:
             if piv[col].std() < 1e-12:
                 piv[col] = np.nan
         c = piv.rank().corr().to_numpy(dtype=float)
@@ -155,23 +201,25 @@ def get_factor_correlation() -> dict:
         pcnt[valid] += 1.0
     mat = np.where(pcnt > 0, acc / np.maximum(pcnt, 1.0), 0.0).round(4)
     return to_jsonable({
-        "factors": ALL_FACTOR_NAMES,
-        "labels": [FACTOR_META_MAP[n]["label"] for n in ALL_FACTOR_NAMES],
+        "library": library,
+        "factors": target_names,
+        "labels": labels,
         "matrix": mat.tolist(),
     })
 
 
 @router.get("/{factor_name}/detail")
-def get_factor_detail(factor_name: str, horizon: int = Query(default=5, ge=1, le=20)) -> dict:
-    if factor_name not in FACTOR_META_MAP:
+def get_factor_detail(factor_name: str, horizon: Annotated[int, Query(ge=1, le=40)] = 5) -> dict:
+    if factor_name not in ALL_FACTOR_META_MAP:
         raise HTTPException(status_code=404, detail=f"Unknown factor: {factor_name}")
+    meta = get_factor_meta(factor_name)
     db = get_duckdb()
     df = db.query_df(
         "SELECT * FROM factor_ic_daily WHERE factor_name = ? AND horizon = ? ORDER BY trade_date",
         [factor_name, horizon],
     )
     if df.empty:
-        return {"factor_name": factor_name, "meta": FACTOR_META_MAP[factor_name], "ic_series": [], "quintile_nav": []}
+        return {"factor_name": factor_name, "meta": meta, "ic_series": [], "quintile_nav": []}
 
     df["trade_date"] = pd.to_datetime(df["trade_date"])
     df["cum_rank_ic"] = df["rank_ic"].fillna(0.0).cumsum()
@@ -207,63 +255,81 @@ def get_factor_detail(factor_name: str, horizon: int = Query(default=5, ge=1, le
 
     return to_jsonable({
         "factor_name": factor_name,
-        "meta": FACTOR_META_MAP[factor_name],
+        "meta": meta,
         "ic_series": ic_series,
         "quintile_nav": quintile_nav,
     })
 
 
-@router.post("/compute")
-def recompute_factors(req: ComputeFactorsRequest) -> dict:
+def _compute_and_persist_factors(req: ComputeFactorsRequest, emit=None) -> dict:
+    def _emit(msg: str, p: float) -> None:
+        if emit is not None:
+            emit(msg, p)
+
+    from app.factors.analyzer import analyze_factors
+    from app.factors.definitions import compute_factors, forward_returns
+    from app.factors.panel import load_market_panel
+    from app.factors.pipeline import standardize_panel
+    from app.factors.service import FactorRunResult
+    from app.factors.universe import apply_universe_filter
+    from app.factors.v5_features import build_v5_features
+    from app.strategy.regime import compute_market_regime, persist_market_regime
+
     db = get_duckdb()
     eng = FactorEngine(db)
-    res = eng.build(codes=_sample_codes_or_all(), start=req.start_date, end=req.end_date, horizon=req.horizon)
-    persisted = eng.persist(res)
-    return to_jsonable({
+    _emit("正在加载全市场行情面板与 PIT 财报公告数据...", 0.10)
+    panel = load_market_panel(_sample_codes_or_all(), req.start_date, req.end_date, db=db)
+    _emit(f"正在过滤动态股票池并计算 {len(panel.codes)} 只真股基础 20 因子...", 0.28)
+    universe = apply_universe_filter(panel, None, eng.all_trade_dates())
+    factors = compute_factors(panel)
+    _emit("正在执行 MAD 去极值与申万行业+对数市值 OLS 中性化...", 0.46)
+    std = standardize_panel(factors.raw, universe.eligible, panel.industry_of(), panel.total_mv)
+
+    extra_raw = None
+    extra_std = None
+    extra_analysis = None
+    fwd = forward_returns(panel, req.horizon)
+    _emit(f"正在计算基础 20 因子 RankIC / ICIR 与 5 分层净值 (未来 {req.horizon} 日)...", 0.60)
+    analysis = analyze_factors(std, fwd, universe.eligible, horizon=req.horizon, status=factors.status)
+
+    if req.include_v5:
+        _emit("正在构建 V5-P10 扩展 25 因子（42 因子完整库 + 风格坐标）并检验单因子 IC...", 0.72)
+        v5_b = build_v5_features(panel, universe.eligible, std_base=std)
+        extra_std = {k: v for k, v in v5_b.features_42.items() if k not in std}
+        extra_raw = {**v5_b.raw_extra, **{k: v for k, v in v5_b.raw_style_z.items() if k in extra_std}}
+        extra_analysis = analyze_factors(extra_std, fwd, universe.eligible, horizon=req.horizon)
+
+    res = FactorRunResult(panel=panel, universe=universe, factors=factors, std=std, analysis=analysis)
+    _emit("正在落盘全量因子值、IC 序列与最新大盘状态至 DuckDB...", 0.88)
+    persisted = eng.persist(
+        res,
+        extra_raw=extra_raw,
+        extra_std=extra_std,
+        extra_analysis=extra_analysis,
+    )
+    if req.start_date is None and req.end_date is None:
+        persist_market_regime(compute_market_regime(panel), db)
+    return {
         "ok": True,
+        "horizon": req.horizon,
+        "include_v5": req.include_v5,
         "universe": res.universe.summary(),
         "persisted": persisted,
         "factor_status": res.factors.status,
-    })
+    }
+
+
+@router.post("/compute")
+def recompute_factors(req: ComputeFactorsRequest) -> dict:
+    return to_jsonable(_compute_and_persist_factors(req))
 
 
 @router.post("/compute-async")
 def recompute_factors_async(req: ComputeFactorsRequest) -> dict:
-    """Non-blocking full-market 20-factor recomputation with real-time progress bar."""
-    def _run(emit) -> dict:
-        db = get_duckdb()
-        eng = FactorEngine(db)
-        emit("正在加载全市场行情面板与 PIT 财报公告数据...", 0.12)
-        from app.factors.panel import load_market_panel
-        from app.factors.universe import apply_universe_filter
-        from app.factors.definitions import compute_factors, forward_returns
-        from app.factors.pipeline import standardize_panel
-        from app.factors.analyzer import analyze_factors
-        from app.factors.service import FactorRunResult
-        from app.strategy.regime import compute_market_regime, persist_market_regime
-
-        panel = load_market_panel(_sample_codes_or_all(), req.start_date, req.end_date, db=db)
-        emit(f"正在过滤动态股票池并计算 {len(panel.codes)} 只真股四维 20 因子...", 0.32)
-        universe = apply_universe_filter(panel, None, eng.all_trade_dates())
-        factors = compute_factors(panel)
-        emit("正在执行 MAD 去极值与申万行业+对数市值 OLS 中性化...", 0.56)
-        std = standardize_panel(factors.raw, universe.eligible, panel.industry_of(), panel.total_mv)
-        emit(f"正在计算单因子 RankIC / ICIR 与 5 分层净值 (未来 {req.horizon} 日)...", 0.74)
-        fwd = forward_returns(panel, req.horizon)
-        analysis = analyze_factors(std, fwd, universe.eligible, horizon=req.horizon, status=factors.status)
-        res = FactorRunResult(panel=panel, universe=universe, factors=factors, std=std, analysis=analysis)
-        emit("正在落盘因子值、IC 序列与最新大盘状态至 DuckDB...", 0.88)
-        persisted = eng.persist(res)
-        persist_market_regime(compute_market_regime(panel), db)
-        return {
-            "ok": True,
-            "universe": res.universe.summary(),
-            "persisted": persisted,
-            "factor_status": res.factors.status,
-        }
-
+    """Non-blocking full-market V5 42-factor + V3 20-factor recomputation with live progress bar."""
+    label = f"全市场 {'V5 42因子' if req.include_v5 else '四维 20因子'} 重算与单因子检验 ({req.horizon}日)"
     return action_task_manager.submit(
         kind="factors_compute",
-        title="全市场四维 20 因子重算与单因子检验",
-        fn=_run,
+        title=label,
+        fn=lambda emit: _compute_and_persist_factors(req, emit=emit),
     )

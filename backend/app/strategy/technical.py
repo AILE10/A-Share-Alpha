@@ -109,11 +109,6 @@ def compute_technical_signals(
 
     # ATR(14) computed on hfq prices then converted back to raw-price scale for exact stop-loss lines
     prev_hc = hc.shift(1)
-    tr = pd.concat(
-        [(hh - hl), (hh - prev_hc).abs(), (hl - prev_hc).abs()],
-        axis=0,
-    )
-    # Vectorized max across the 3 true-range components
     tr_arr = np.maximum(
         (hh - hl).to_numpy(dtype=float),
         np.maximum((hh - prev_hc).abs().to_numpy(dtype=float), (hl - prev_hc).abs().to_numpy(dtype=float)),

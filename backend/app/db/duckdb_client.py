@@ -174,21 +174,74 @@ CREATE TABLE IF NOT EXISTS corporate_actions (
 """
 
 
+class _RWLock:
+    """Reentrant-writer reader-writer lock enabling concurrent DuckDB read cursors & exclusive writes."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._writer_tid: int | None = None
+        self._writer_depth = 0
+        self._writers_waiting = 0
+
+    def acquire_read(self) -> None:
+        tid = threading.get_ident()
+        with self._cond:
+            if self._writer_tid == tid:
+                self._writer_depth += 1
+                return
+            while self._writer_tid is not None or self._writers_waiting > 0:
+                self._cond.wait()
+            self._readers += 1
+
+    def release_read(self) -> None:
+        tid = threading.get_ident()
+        with self._cond:
+            if self._writer_tid == tid:
+                self._writer_depth -= 1
+                return
+            self._readers -= 1
+            if self._readers == 0:
+                self._cond.notify_all()
+
+    def acquire_write(self) -> None:
+        tid = threading.get_ident()
+        with self._cond:
+            if self._writer_tid == tid:
+                self._writer_depth += 1
+                return
+            self._writers_waiting += 1
+            try:
+                while self._writer_tid is not None or self._readers > 0:
+                    self._cond.wait()
+                self._writer_tid = tid
+                self._writer_depth = 1
+            finally:
+                self._writers_waiting -= 1
+
+    def release_write(self) -> None:
+        with self._cond:
+            self._writer_depth -= 1
+            if self._writer_depth == 0:
+                self._writer_tid = None
+                self._cond.notify_all()
+
+
 class DuckDBClient:
-    """Thread-safe DuckDB wrapper with idempotent upsert and schema bootstrap."""
+    """Thread-safe DuckDB wrapper with concurrent per-thread read cursors & exclusive transactional upserts."""
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         settings = get_settings()
         self.db_path = Path(db_path) if db_path is not None else Path(settings.duckdb_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
+        self._rw = _RWLock()
         self._conn = duckdb.connect(str(self.db_path))
         self.init_schema()
 
     def init_schema(self) -> None:
-        with self._lock:
+        self._rw.acquire_write()
+        try:
             self._conn.execute(DUCKDB_SCHEMA_SQL)
-            # Safe additive migrations for pre-existing local DuckDB files
             for col_sql in (
                 "ALTER TABLE financial_pit ADD COLUMN IF NOT EXISTS net_profit_cum DOUBLE",
                 "ALTER TABLE financial_pit ADD COLUMN IF NOT EXISTS net_profit_q DOUBLE",
@@ -202,28 +255,53 @@ class DuckDBClient:
                 "ALTER TABLE market_regime_daily ADD COLUMN IF NOT EXISTS csi300_ma60 DOUBLE",
             ):
                 self._conn.execute(col_sql)
+        finally:
+            self._rw.release_write()
 
     def execute(self, sql: str, params: Sequence[Any] | None = None) -> None:
-        with self._lock:
+        self._rw.acquire_write()
+        try:
             if params is not None:
                 self._conn.execute(sql, list(params))
             else:
                 self._conn.execute(sql)
+        finally:
+            self._rw.release_write()
 
     def query_df(self, sql: str, params: Sequence[Any] | None = None) -> pd.DataFrame:
-        with self._lock:
+        self._rw.acquire_read()
+        cur = None
+        try:
+            cur = self._conn.cursor()
             if params is not None:
-                return self._conn.execute(sql, list(params)).df()
-            return self._conn.execute(sql).df()
+                return cur.execute(sql, list(params)).df()
+            return cur.execute(sql).df()
+        finally:
+            if cur is not None:
+                try:
+                    cur.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._rw.release_read()
 
     def query_scalar(self, sql: str, params: Sequence[Any] | None = None) -> Any:
-        with self._lock:
+        self._rw.acquire_read()
+        cur = None
+        try:
+            cur = self._conn.cursor()
             row = (
-                self._conn.execute(sql, list(params)).fetchone()
+                cur.execute(sql, list(params)).fetchone()
                 if params is not None
-                else self._conn.execute(sql).fetchone()
+                else cur.execute(sql).fetchone()
             )
             return row[0] if row else None
+        finally:
+            if cur is not None:
+                try:
+                    cur.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._rw.release_read()
 
     def upsert_df(self, table_name: str, df: pd.DataFrame, chunk_size: int = 200_000) -> int:
         """Idempotently upsert DataFrame rows using INSERT OR REPLACE matching table columns.
@@ -233,9 +311,19 @@ class DuckDBClient:
         """
         if df is None or df.empty:
             return 0
-        with self._lock:
-            table_cols_df = self._conn.execute(f"PRAGMA table_info('{table_name}')").df()
+        self._rw.acquire_read()
+        cur = None
+        try:
+            cur = self._conn.cursor()
+            table_cols_df = cur.execute(f"PRAGMA table_info('{table_name}')").df()
             table_cols = list(table_cols_df["name"])
+        finally:
+            if cur is not None:
+                try:
+                    cur.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._rw.release_read()
         use_cols = [c for c in df.columns if c in table_cols]
         if not use_cols:
             raise ValueError(f"No matching columns for table {table_name}: {list(df.columns)}")
@@ -247,7 +335,8 @@ class DuckDBClient:
         for start_i in range(0, total, step):
             chunk = clean_df.iloc[start_i : start_i + step]
             tmp_view = f"tmp_{uuid.uuid4().hex[:12]}"
-            with self._lock:
+            self._rw.acquire_write()
+            try:
                 self._conn.register(tmp_view, chunk)
                 try:
                     self._conn.execute(
@@ -255,16 +344,20 @@ class DuckDBClient:
                     )
                 finally:
                     self._conn.unregister(tmp_view)
+            finally:
+                self._rw.release_write()
             if start_i + step < total:
-                # Briefly yield the lock so incoming UI/API read queries never starve
                 time.sleep(0.01)
         return total
 
     def close(self) -> None:
-        with self._lock:
+        self._rw.acquire_write()
+        try:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+        finally:
+            self._rw.release_write()
 
 
 _duckdb_singleton: DuckDBClient | None = None

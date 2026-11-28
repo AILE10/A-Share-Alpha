@@ -2,10 +2,21 @@ export interface RegimeCard {
   trade_date: string;
   regime: 'OFFENSIVE' | 'NEUTRAL' | 'DEFENSIVE' | 'UNKNOWN';
   target_exposure: number;
+  style_mode?: 'ALL_MARKET' | 'LARGE_CAP_RESCUE' | string;
+  min_mcap_quantile?: number;
   csi1000_close: number | null;
+  csi1000_pct_chg?: number | null;
   csi1000_ma20: number | null;
   csi1000_ma60: number | null;
+  csi300_close?: number | null;
+  csi300_pct_chg?: number | null;
   breadth_above_ma20: number | null;
+  is_realtime?: boolean;
+  quote_time?: string;
+  updated_at?: string;
+  advancers?: number;
+  decliners?: number;
+  quoted_count?: number;
   history: Array<{
     date: string;
     csi1000_close: number;
@@ -83,6 +94,7 @@ export interface FactorSummaryItem {
   ls_annual_return: number | null;
   decay_status: 'STABLE' | 'DECAYING' | 'REVERSED' | 'INSUFFICIENT';
   n_periods: number;
+  coverage_recent_60d?: number | null;
   data_status: 'OK' | 'PARTIAL_DEGRADED' | 'DEGRADED_MISSING';
 }
 

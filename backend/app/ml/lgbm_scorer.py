@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import os
 import pickle
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Literal
@@ -21,7 +22,7 @@ from app.ml.splitter import PurgedWalkForwardSplitter, WalkForwardFold
 
 logger = get_logger(__name__)
 
-ModelMode = Literal["regression", "lambdarank"]
+ModelMode = Literal["v5_hetero", "regression", "lambdarank"]
 DEFAULT_ENSEMBLE_SEEDS: tuple[int, ...] = (42, 1024, 2026, 7, 99, 777)
 
 
@@ -224,7 +225,7 @@ def _zscore_by_group_idx(group_ids: np.ndarray, raw_pred: np.ndarray) -> np.ndar
 
 def _atomic_pickle_dump(obj, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".tmp.{os.getpid()}")
+    tmp = path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
     try:
         with open(tmp, "wb") as f:
             pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)

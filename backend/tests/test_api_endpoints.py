@@ -13,6 +13,7 @@ def test_openapi_routes_registered():
     paths = openapi_paths | ws_paths
     expected = {
         "/api/v1/health",
+        "/api/v1/header/status",
         "/api/v1/tasks",
         "/api/v1/tasks/{task_id}",
         "/api/v1/ws/stream",
@@ -21,6 +22,7 @@ def test_openapi_routes_registered():
         "/api/v1/dashboard/regime/refresh",
         "/api/v1/dashboard/regime/refresh-async",
         "/api/v1/data/status",
+        "/api/v1/factors/meta",
         "/api/v1/factors/summary",
         "/api/v1/factors/correlation",
         "/api/v1/factors/{factor_name}/detail",
@@ -32,6 +34,7 @@ def test_openapi_routes_registered():
         "/api/v1/backtest/cache-status",
         "/api/v1/backtest/cache-clear",
         "/api/v1/backtest/runs",
+        "/api/v1/backtest/runs/{run_id}/trades",
         "/api/v1/signals/latest",
         "/api/v1/signals/refresh",
         "/api/v1/signals/refresh-async",
@@ -57,6 +60,10 @@ def test_core_routers_on_real_data(real_db, sample_codes):
     ds = dashboard.get_data_status()
     assert ds["stocks_synced"] >= 50
 
+    hdr = dashboard.get_header_status()
+    assert hdr["broker_mode"] in ("PAPER", "ASSISTED", "QMT")
+    assert hdr["stocks_synced"] >= 50
+
     dash = dashboard.get_dashboard_summary()
     assert dash["regime"]["regime"] in ("OFFENSIVE", "NEUTRAL", "DEFENSIVE")
     assert "risk_watermarks" in dash
@@ -65,8 +72,14 @@ def test_core_routers_on_real_data(real_db, sample_codes):
     wf = dashboard.get_daily_workflow()
     assert len(wf["steps"]) == 5
 
+    fac_meta = factors.get_factors_metadata()
+    assert len(fac_meta["v5_42"]) == 42
+
     fac = factors.get_factors_summary(horizon=5, decay_window=20)
     assert len(fac["factors"]) == len(ALL_FACTOR_NAMES) == 20
+
+    fac_v5 = factors.get_factors_summary(horizon=5, decay_window=20, library="v5_42")
+    assert len(fac_v5["factors"]) == 42
 
     corr = factors.get_factor_correlation()
     assert len(corr["matrix"]) == len(ALL_FACTOR_NAMES) == 20

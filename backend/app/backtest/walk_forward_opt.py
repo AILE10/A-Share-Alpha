@@ -27,6 +27,9 @@ def run_walk_forward_heatmap(
     progress_cb: Callable[[str, float], None] | None = None,
     start_date: pd.Timestamp | None = None,
     end_date: pd.Timestamp | None = None,
+    raw_style_z: dict[str, pd.DataFrame] | None = None,
+    vol20_ann: pd.DataFrame | None = None,
+    vol20_pct: pd.DataFrame | None = None,
 ) -> dict:
     """Evaluate a 2D parameter grid strictly on out-of-sample Walk-Forward predictions."""
     x_vals = x_values or [3, 5, 10]
@@ -44,7 +47,16 @@ def run_walk_forward_heatmap(
                 progress_cb(f"参数敏感性热力图扫描 ({step}/{total}): {x_param}={xv}, {y_param}={yv}", (step - 1) / total)
             cfg = replace(base_config, **{x_param: xv, y_param: yv})
             res = AShareBacktestEngine(cfg).run(
-                panel, oos_scores, eligible, technical, regime_df, start_date=start_date, end_date=end_date
+                panel,
+                oos_scores,
+                eligible,
+                technical,
+                regime_df,
+                start_date=start_date,
+                end_date=end_date,
+                raw_style_z=raw_style_z,
+                vol20_ann=vol20_ann,
+                vol20_pct=vol20_pct,
             )
             m = res.metrics
             val = float(m.get(metric, 0.0) or 0.0)

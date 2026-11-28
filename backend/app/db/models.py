@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, date
 
-from sqlalchemy import Boolean, Date, DateTime, Float, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, Float, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.calendar import now_cn
@@ -64,6 +64,8 @@ class PaperAccount(Base):
     peak_equity: Mapped[float] = mapped_column(Float, default=1_000_000.0)
     current_drawdown: Mapped[float] = mapped_column(Float, default=0.0)
     fuse_status: Mapped[str] = mapped_column(String(24), default="NORMAL")
+    fuse_reset_date: Mapped[str] = mapped_column(String(16), default="")
+    fuse_state_json: Mapped[str] = mapped_column(Text, default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_cn, onupdate=_utcnow_cn)
 
 
@@ -78,6 +80,9 @@ class PaperPosition(Base):
     sw_l1_name: Mapped[str] = mapped_column(String(64), default="未分类")
     total_shares: Mapped[int] = mapped_column(Integer, default=0)
     sellable_shares: Mapped[int] = mapped_column(Integer, default=0)
+    locked_today_shares: Mapped[int] = mapped_column(Integer, default=0)
+    locked_date: Mapped[str] = mapped_column(String(16), default="")
+    last_ca_date: Mapped[str] = mapped_column(String(16), default="")
     avg_cost: Mapped[float] = mapped_column(Float, default=0.0)
     entry_date: Mapped[str] = mapped_column(String(16), default="")
     highest_price_since_entry: Mapped[float] = mapped_column(Float, default=0.0)
@@ -93,6 +98,10 @@ class PaperPosition(Base):
 
 class PaperOrder(Base):
     __tablename__ = "paper_orders"
+    __table_args__ = (
+        Index("ix_paper_orders_acct_created", "account_id", "created_at"),
+        Index("ix_paper_orders_acct_status", "account_id", "status"),
+    )
 
     order_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     account_id: Mapped[str] = mapped_column(String(64), index=True)
@@ -112,6 +121,7 @@ class PaperOrder(Base):
     status: Mapped[str] = mapped_column(String(32), default="SUBMITTED")
     broker_mode: Mapped[str] = mapped_column(String(24), default="PAPER")
     signal_id: Mapped[str] = mapped_column(String(64), default="")
+    external_order_id: Mapped[str] = mapped_column(String(64), default="")
     reject_reason: Mapped[str] = mapped_column(Text, default="")
     reason_summary: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_cn)
@@ -140,6 +150,7 @@ class PaperNavDaily(Base):
 
 class SignalRecommendation(Base):
     __tablename__ = "signal_recommendations"
+    __table_args__ = (Index("ix_signals_status_rank", "status", "composite_rank"),)
 
     signal_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     trade_date: Mapped[str] = mapped_column(String(16), index=True)
@@ -233,4 +244,19 @@ class DailyWorkflowRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     summary: Mapped[str] = mapped_column(Text, default="")
     detail_json: Mapped[str] = mapped_column(Text, default="{}")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_cn, onupdate=_utcnow_cn)
+
+
+class TrancheState(Base):
+    """Persistent 4-tranche overlapping virtual portfolio state for V5-P10 live paper trading."""
+
+    __tablename__ = "tranche_states"
+
+    account_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    n_tranches: Mapped[int] = mapped_column(Integer, default=4)
+    step_days: Mapped[int] = mapped_column(Integer, default=5)
+    tranche_counter: Mapped[int] = mapped_column(Integer, default=0)
+    tranches_json: Mapped[str] = mapped_column(Text, default="[]")
+    last_rotate_date: Mapped[str] = mapped_column(String(16), default="")
+    last_target_exp: Mapped[float] = mapped_column(Float, default=-1.0)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_cn, onupdate=_utcnow_cn)

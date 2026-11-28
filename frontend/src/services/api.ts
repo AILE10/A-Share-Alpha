@@ -2,11 +2,14 @@ import axios from 'axios';
 
 export const http = axios.create({
   baseURL: '/api/v1',
-  timeout: 180_000,
+  timeout: 20_000,
 });
 
+const LONG_TIMEOUT = { timeout: 300_000 };
+
 export const api = {
-  // Unified Background Action Tasks (live progress)
+  // Lightweight header status + Unified Background Action Tasks (live progress)
+  getHeaderStatus: () => http.get('/header/status').then((r) => r.data),
   listActionTasks: (activeOnly = false, kind?: string) =>
     http.get('/tasks', { params: { active_only: activeOnly, ...(kind ? { kind } : {}) } }).then((r) => r.data),
   getActionTask: (taskId: string) =>
@@ -15,7 +18,7 @@ export const api = {
   // Dashboard & Data
   getDashboardSummary: () => http.get('/dashboard/summary').then((r) => r.data),
   getDailyWorkflow: () => http.get('/dashboard/workflow').then((r) => r.data),
-  refreshRealtimeRegime: () => http.post('/dashboard/regime/refresh').then((r) => r.data),
+  refreshRealtimeRegime: () => http.post('/dashboard/regime/refresh', null, LONG_TIMEOUT).then((r) => r.data),
   refreshRealtimeRegimeAsync: () => http.post('/dashboard/regime/refresh-async').then((r) => r.data),
   getDataStatus: () => http.get('/data/status').then((r) => r.data),
   triggerDataSync: (
@@ -24,31 +27,37 @@ export const api = {
   ) => http.post('/data/sync', { mode, ...(options || {}) }).then((r) => r.data),
   getHealth: () => http.get('/health').then((r) => r.data),
 
-  // Factors
-  getFactorsSummary: (horizon = 5) => http.get('/factors/summary', { params: { horizon } }).then((r) => r.data),
+  // Factors (V5 42-factor & V3 20-factor libraries, 5/10/20/40d horizons)
+  getFactorsMeta: () => http.get('/factors/meta').then((r) => r.data),
+  getFactorsSummary: (horizon = 5, library: 'v3_20' | 'v5_42' = 'v3_20') =>
+    http.get('/factors/summary', { params: { horizon, library } }).then((r) => r.data),
   getFactorDetail: (name: string, horizon = 5) =>
-    http.get(`/factors/${name}/detail`, { params: { horizon } }).then((r) => r.data),
-  getFactorCorrelation: () => http.get('/factors/correlation').then((r) => r.data),
-  recomputeFactors: (horizon = 5) => http.post('/factors/compute', { horizon }).then((r) => r.data),
-  recomputeFactorsAsync: (horizon = 5) => http.post('/factors/compute-async', { horizon }).then((r) => r.data),
+    http.get(`/factors/${encodeURIComponent(name)}/detail`, { params: { horizon } }).then((r) => r.data),
+  getFactorCorrelation: (library: 'v3_20' | 'v5_42' = 'v3_20') =>
+    http.get('/factors/correlation', { params: { library } }).then((r) => r.data),
+  recomputeFactors: (horizon = 20, includeV5 = true) =>
+    http.post('/factors/compute', { horizon, include_v5: includeV5 }, LONG_TIMEOUT).then((r) => r.data),
+  recomputeFactorsAsync: (horizon = 20, includeV5 = true) =>
+    http.post('/factors/compute-async', { horizon, include_v5: includeV5 }).then((r) => r.data),
 
   // Backtest & Optimization
   listBacktestRuns: () => http.get('/backtest/runs').then((r) => r.data),
-  getBacktestRun: (id: string) => http.get(`/backtest/runs/${id}`).then((r) => r.data),
+  getBacktestRun: (id: string, tradesLimit = 50) =>
+    http.get(`/backtest/runs/${encodeURIComponent(id)}`, { params: { trades_limit: tradesLimit } }).then((r) => r.data),
   deleteBacktestRun: (id: string) => http.delete(`/backtest/runs/${encodeURIComponent(id)}`).then((r) => r.data),
-  runBacktest: (payload: Record<string, any>) => http.post('/backtest/run', payload).then((r) => r.data),
+  runBacktest: (payload: Record<string, any>) => http.post('/backtest/run', payload, LONG_TIMEOUT).then((r) => r.data),
   runBacktestAsync: (payload: Record<string, any>) => http.post('/backtest/run-async', payload).then((r) => r.data),
   listBacktestJobs: () => http.get('/backtest/jobs').then((r) => r.data),
   getBacktestJob: (jobId: string) => http.get(`/backtest/jobs/${encodeURIComponent(jobId)}`).then((r) => r.data),
   getBacktestCacheStatus: () => http.get('/backtest/cache-status').then((r) => r.data),
   clearBacktestCache: () => http.post('/backtest/cache-clear').then((r) => r.data),
   runWalkForwardOpt: (payload: Record<string, any>) =>
-    http.post('/backtest/walk-forward-opt', payload).then((r) => r.data),
+    http.post('/backtest/walk-forward-opt', payload, LONG_TIMEOUT).then((r) => r.data),
 
   // Signals & K-Line
   getLatestSignals: () => http.get('/signals/latest').then((r) => r.data),
   refreshSignals: (fetchLiveQuotes = true) =>
-    http.post('/signals/refresh', null, { params: { fetch_live_quotes: fetchLiveQuotes } }).then((r) => r.data),
+    http.post('/signals/refresh', null, { params: { fetch_live_quotes: fetchLiveQuotes }, ...LONG_TIMEOUT }).then((r) => r.data),
   refreshSignalsAsync: (fetchLiveQuotes = true) =>
     http.post('/signals/refresh-async', null, { params: { fetch_live_quotes: fetchLiveQuotes } }).then((r) => r.data),
   getStockKLine: (tsCode: string, limit = 160) =>
@@ -58,13 +67,13 @@ export const api = {
   getPaperAccount: () => http.get('/paper/account').then((r) => r.data),
   getPaperNav: () => http.get('/paper/nav').then((r) => r.data),
   triggerPreMarketUnlockAsync: () => http.post('/paper/pre-market-unlock-async').then((r) => r.data),
-  triggerIntradayRefresh: () => http.post('/paper/intraday-refresh').then((r) => r.data),
+  triggerIntradayRefresh: () => http.post('/paper/intraday-refresh', null, LONG_TIMEOUT).then((r) => r.data),
   triggerIntradayRefreshAsync: () => http.post('/paper/intraday-refresh-async').then((r) => r.data),
   triggerPaperRebalance: (fetchLiveQuotes = true) =>
-    http.post('/paper/rebalance', { fetch_live_quotes: fetchLiveQuotes }).then((r) => r.data),
+    http.post('/paper/rebalance', { fetch_live_quotes: fetchLiveQuotes }, LONG_TIMEOUT).then((r) => r.data),
   triggerPaperRebalanceAsync: (fetchLiveQuotes = true) =>
     http.post('/paper/rebalance-async', { fetch_live_quotes: fetchLiveQuotes }).then((r) => r.data),
-  resetPaperAccount: (initialCash = 300_000, clearReviews = true, clearSignals = true, clearAuditLogs = true) =>
+  resetPaperAccount: (initialCash = 500_000, clearReviews = true, clearSignals = true, clearAuditLogs = true) =>
     http
       .post('/paper/reset', {
         initial_cash: initialCash,
@@ -74,12 +83,12 @@ export const api = {
       })
       .then((r) => r.data),
   listWeeklyReviews: () => http.get('/paper/reviews').then((r) => r.data),
-  generateWeeklyReview: () => http.post('/paper/reviews/generate').then((r) => r.data),
+  generateWeeklyReview: () => http.post('/paper/reviews/generate', null, LONG_TIMEOUT).then((r) => r.data),
   generateWeeklyReviewAsync: () => http.post('/paper/reviews/generate-async').then((r) => r.data),
   listModelVersions: () => http.get('/models/versions').then((r) => r.data),
-  retrainModel: (modelType = 'regression', notes = '工作台一键滚动重训 (Huber 10d · 6-Seed Bagging)') =>
-    http.post('/models/retrain', { model_type: modelType, notes }).then((r) => r.data),
-  retrainModelAsync: (modelType = 'regression', notes = '工作台一键滚动重训 (Huber 10d · 6-Seed Bagging)') =>
+  retrainModel: (modelType = 'v5_hetero', notes = '工作台一键滚动重训 (V5-P10 42因子异构多周期 · 10日严格隔离)') =>
+    http.post('/models/retrain', { model_type: modelType, notes }, LONG_TIMEOUT).then((r) => r.data),
+  retrainModelAsync: (modelType = 'v5_hetero', notes = '工作台一键滚动重训 (V5-P10 42因子异构多周期 · 10日严格隔离)') =>
     http.post('/models/retrain-async', { model_type: modelType, notes }).then((r) => r.data),
   activateModelVersion: (versionId: string) =>
     http.post(`/models/${encodeURIComponent(versionId)}/activate`).then((r) => r.data),
@@ -104,6 +113,22 @@ export const api = {
 export const fmtPct = (v: number | null | undefined, digits = 2): string => {
   if (v === null || v === undefined || Number.isNaN(v)) return '-';
   return `${v >= 0 ? '+' : ''}${(v * 100).toFixed(digits)}%`;
+};
+
+/** Safely extract human-readable error message from Axios/FastAPI errors (including HTTP 422 array `detail`). */
+export const extractErrorMsg = (err: any, fallback: string): string => {
+  const detail = err?.response?.data?.detail;
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const msgs = detail
+      .map((d: any) => (typeof d === 'string' ? d : d?.msg || d?.message))
+      .filter((x: any) => typeof x === 'string' && x.trim());
+    if (msgs.length) return msgs.join('；');
+  }
+  if (detail && typeof detail === 'object' && typeof detail.message === 'string') {
+    return detail.message;
+  }
+  return fallback;
 };
 
 export const fmtNum = (v: number | null | undefined, digits = 2): string => {

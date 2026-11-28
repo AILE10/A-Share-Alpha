@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
 
-from app.broker.gateway import BrokerGateway
+from app.broker.gateway import get_broker_gateway
 from app.config import get_settings
 from app.core.task_manager import action_task_manager
 from app.db.duckdb_client import get_duckdb
@@ -22,8 +23,8 @@ router = APIRouter(tags=["Paper Trading, Review & Models"])
 
 
 class RetrainRequest(BaseModel):
-    model_type: str = "regression"
-    notes: str = "工作台一键滚动重训 (Huber 10d · 6-Seed Bagging)"
+    model_type: Literal["v5_hetero", "regression", "lambdarank"] = "v5_hetero"
+    notes: str = "工作台一键滚动重训 (V5-P10 42因子异构 · 10日严格隔离 · 3错峰日历)"
 
 
 class RebalanceRequest(BaseModel):
@@ -31,7 +32,7 @@ class RebalanceRequest(BaseModel):
 
 
 class ResetPaperRequest(BaseModel):
-    initial_cash: float = 300_000.0
+    initial_cash: float = Field(default=500_000.0, ge=10_000.0, le=1_000_000_000.0)
     clear_reviews: bool = True
     clear_signals: bool = True
     clear_audit_logs: bool = True
@@ -44,7 +45,7 @@ def _sample_codes() -> list[str] | None:
 
 @router.get("/paper/account")
 def get_paper_account() -> dict:
-    gw = BrokerGateway(get_sqlite_db())
+    gw = get_broker_gateway(get_sqlite_db())
     return to_jsonable(gw.paper.get_account_state())
 
 
@@ -86,8 +87,8 @@ def trigger_pre_market_unlock_async() -> dict:
 def trigger_intraday_refresh() -> dict:
     wf = get_workflow_tracker()
     wf.mark_running("intraday_monitor", "正在刷新盘中实时快照与大盘状态...", trigger_source="MANUAL")
+    paper = PaperTradingService(get_duckdb(), get_sqlite_db())
     try:
-        paper = PaperTradingService(get_duckdb(), get_sqlite_db())
         res = paper.intraday_refresh(candidate_codes=_sample_codes())
         quoted = int(res.get("quoted_count", 0))
         alerts = len(res.get("stop_alerts", []) or [])
@@ -101,6 +102,8 @@ def trigger_intraday_refresh() -> dict:
     except Exception as exc:  # noqa: BLE001
         wf.mark_failed("intraday_monitor", str(exc), trigger_source="MANUAL")
         raise
+    finally:
+        paper.close()
 
 
 @router.post("/paper/intraday-refresh-async")
@@ -108,8 +111,8 @@ def trigger_intraday_refresh_async() -> dict:
     def _run(emit):
         wf = get_workflow_tracker()
         wf.mark_running("intraday_monitor", "正在刷新盘中实时快照与大盘状态...", trigger_source="MANUAL")
+        paper = PaperTradingService(get_duckdb(), get_sqlite_db())
         try:
-            paper = PaperTradingService(get_duckdb(), get_sqlite_db())
             res = paper.intraday_refresh(candidate_codes=_sample_codes(), progress_cb=emit)
             quoted = int(res.get("quoted_count", 0))
             alerts = len(res.get("stop_alerts", []) or [])
@@ -128,6 +131,8 @@ def trigger_intraday_refresh_async() -> dict:
         except Exception as exc:  # noqa: BLE001
             wf.mark_failed("intraday_monitor", str(exc), trigger_source="MANUAL")
             raise
+        finally:
+            paper.close()
 
     return action_task_manager.submit(
         kind="paper_intraday",
@@ -140,8 +145,8 @@ def trigger_intraday_refresh_async() -> dict:
 def trigger_paper_rebalance(req: RebalanceRequest = RebalanceRequest()) -> dict:
     wf = get_workflow_tracker()
     wf.mark_running("rebalance_1440", "正在重算全市场选股并执行调仓...", trigger_source="MANUAL")
+    paper = PaperTradingService(get_duckdb(), get_sqlite_db())
     try:
-        paper = PaperTradingService(get_duckdb(), get_sqlite_db())
         res = paper.run_rebalance(codes=_sample_codes(), fetch_live_quotes=req.fetch_live_quotes)
         n_ord = len(res.get("orders_executed", []) or [])
         n_pos = int(res.get("positions_count", 0))
@@ -155,6 +160,8 @@ def trigger_paper_rebalance(req: RebalanceRequest = RebalanceRequest()) -> dict:
     except Exception as exc:  # noqa: BLE001
         wf.mark_failed("rebalance_1440", str(exc), trigger_source="MANUAL")
         raise
+    finally:
+        paper.close()
 
 
 @router.post("/paper/rebalance-async")
@@ -162,8 +169,8 @@ def trigger_paper_rebalance_async(req: RebalanceRequest = RebalanceRequest()) ->
     def _run(emit):
         wf = get_workflow_tracker()
         wf.mark_running("rebalance_1440", "正在重算全市场选股并执行模拟盘调仓...", trigger_source="MANUAL")
+        paper = PaperTradingService(get_duckdb(), get_sqlite_db())
         try:
-            paper = PaperTradingService(get_duckdb(), get_sqlite_db())
             res = paper.run_rebalance(
                 codes=_sample_codes(),
                 fetch_live_quotes=req.fetch_live_quotes,
@@ -185,6 +192,8 @@ def trigger_paper_rebalance_async(req: RebalanceRequest = RebalanceRequest()) ->
         except Exception as exc:  # noqa: BLE001
             wf.mark_failed("rebalance_1440", str(exc), trigger_source="MANUAL")
             raise
+        finally:
+            paper.close()
 
     return action_task_manager.submit(
         kind="paper_rebalance",
@@ -210,7 +219,7 @@ def reset_paper_account(req: ResetPaperRequest = ResetPaperRequest()) -> dict:
 
 
 @router.get("/paper/reviews")
-def list_weekly_reviews(limit: int = 20) -> list[dict]:
+def list_weekly_reviews(limit: Annotated[int, Query(ge=1, le=100)] = 20) -> list[dict]:
     eng = WeeklyReviewEngine(get_duckdb(), get_sqlite_db())
     items = eng.list_reviews(limit=limit)
     return to_jsonable(items)

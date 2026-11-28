@@ -12,35 +12,55 @@ import numpy as np
 import pandas as pd
 
 from app.api.ws_manager import ws_manager
-from app.core.calendar import today_cn
+from app.core.calendar import count_open_days_between, today_cn
 from app.core.constants import (
     ALL_FACTOR_NAMES,
     DEFAULT_BLOCK_NEW_ENTRY_BULL_HOLD,
+    DEFAULT_BUFFER_RANK,
     DEFAULT_BULL_MOM_H120_WEIGHT,
     DEFAULT_BULL_MOM_RET20_WEIGHT,
+    DEFAULT_EQUITY_BUDGET_SCALE,
+    DEFAULT_INV_VOL_BETA,
+    DEFAULT_KEEP_VOL_PCT_PAD,
+    DEFAULT_MAX_VOL_PCT,
+    DEFAULT_MIN_MCAP_YI,
     DEFAULT_MIN_PRICE,
+    DEFAULT_N_TRANCHES,
     DEFAULT_NON_BULL_BP250_WEIGHT,
     DEFAULT_NON_BULL_DL250_WEIGHT,
+    DEFAULT_SCORE_ALPHA,
+    DEFAULT_TARGET_HOLDINGS,
+    DEFAULT_TRANCHE_STEP_DAYS,
+    DEFAULT_WARN_EXPOSURE_MULT,
     FACTOR_META_MAP,
+    get_factor_meta,
 )
 from app.core.logging import get_logger
 from app.db.duckdb_client import DuckDBClient, get_duckdb
-from app.db.models import PaperAccount, PaperOrder, PaperPosition, SignalRecommendation
+from app.db.models import PaperAccount, PaperOrder, PaperPosition, SignalRecommendation, TrancheState
 from app.db.sqlite_client import SQLiteDatabase, get_sqlite_db
 from app.factors.service import FactorEngine, to_jsonable
+from app.factors.v5_features import build_v5_features
 from app.ml.lgbm_scorer import LGBMConfig, LGBMScorer, build_ml_dataset
 from app.ml.model_registry import ModelRegistry
+from app.ml.v5_ensemble import V5HeteroEnsembleModel
 from app.strategy.dynamic_holding import (
     DynamicHoldingConfig,
     HeldPositionState,
     compute_dynamic_stop_price,
     select_dynamic_portfolio,
 )
-from app.strategy.optimizer import PortfolioConfig, select_portfolio_names, solve_portfolio_weights
+from app.strategy.optimizer import (
+    PortfolioConfig,
+    _project_constraints,
+    select_portfolio_names,
+    solve_portfolio_weights,
+)
 from app.strategy.regime import (
     apply_bull_momentum_overlay,
     apply_non_bull_lowpos_overlay,
     compute_bull_momentum_zscores,
+    compute_l3_rescue_scores,
     compute_market_regime,
     compute_non_bull_lowpos_zscores,
     persist_market_regime,
@@ -57,6 +77,8 @@ class RecommendationBundle:
     model_version_id: str
     recommendations: list[dict]
     top_candidates_codes: list[str]
+    model_type: str = "v5_hetero"
+    pending_tranche_commit: dict | None = None
 
 
 class RecommendationEngine:
@@ -76,11 +98,11 @@ class RecommendationEngine:
         try:
             return self.registry.load_active_booster()
         except FileNotFoundError:
-            logger.info("No active model in registry yet; training initial production LightGBM snapshot")
-            meta, _ = self.registry.retrain_and_register(
+            logger.info("No active model in registry yet; training initial production V5-P10 Heterogeneous snapshot")
+            self.registry.retrain_and_register(
                 codes=codes,
-                model_type="regression",
-                notes="首次初始化训练快照 (Huber 10d · 6-Seed Bagging)",
+                model_type="v5_hetero",
+                notes="首次初始化训练快照 (V5-P10 42因子异构多周期 · 10日严格隔离)",
                 duckdb_client=self.db,
             )
             return self.registry.load_active_booster()
@@ -100,26 +122,41 @@ class RecommendationEngine:
         broadcast: bool = True,
         refresh_realtime_regime: bool | None = None,
         factor_run=None,
+        commit_tranche: bool = False,
         progress_cb: Callable[[str, float], None] | None = None,
     ) -> RecommendationBundle:
         def _emit(stage: str, pct: float) -> None:
             if progress_cb is not None:
                 progress_cb(stage, pct)
 
-        _emit("正在加载当前激活 6-Seed LightGBM 生产模型...", 0.06)
+        _emit("正在加载当前激活生产选股模型...", 0.06)
         booster, model_meta = self._ensure_active_model(codes=codes)
+        is_v5 = isinstance(booster, V5HeteroEnsembleModel) or str(model_meta.get("model_type", "")) == "v5_hetero"
         feats = model_meta.get("feature_list") or list(ALL_FACTOR_NAMES)
 
         if factor_run is not None:
             f_run = factor_run
         else:
-            _emit("正在加载全市场行情面板并计算四维 20 因子与中性化...", 0.16)
-            f_run = FactorEngine(self.db).build(codes=codes, compute_analysis=False)
+            # Fast live inference path: load only trailing ~360 trading days (sufficient for all 250d
+            # rolling factors, MA60 & 250d price/BP anchors -> ~70% less RAM & latency at 14:40!)
+            live_start = None
+            try:
+                td_df = self.db.query_df(
+                    "SELECT DISTINCT trade_date FROM daily_bars ORDER BY trade_date DESC LIMIT 360"
+                )
+                if not td_df.empty:
+                    live_start = pd.to_datetime(td_df["trade_date"].iloc[-1]).date()
+            except Exception:  # noqa: BLE001
+                live_start = None
+            _emit("正在加载近 360 个交易日全市场面板并计算正交因子...", 0.16)
+            f_run = FactorEngine(self.db).build(codes=codes, start=live_start, compute_analysis=False)
         panel = f_run.panel
+        v5_feat = build_v5_features(panel, f_run.universe.eligible, std_base=f_run.std) if is_v5 else None
         _emit(f"正在计算 {len(panel.codes)} 只真股技术面防追高共振与大盘择时...", 0.36)
         tech = compute_technical_signals(panel)
         regime_df = compute_market_regime(panel)
-        persist_market_regime(regime_df, self.db)
+        if codes is None and not regime_df.empty:
+            persist_market_regime(regime_df.tail(5), self.db)
 
         latest_dt = panel.dates[-1]
         latest_str = str(latest_dt.date())
@@ -172,10 +209,11 @@ class RecommendationEngine:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Live realtime regime overlay skipped; falling back to EOD regime: %s", exc)
 
-        # Score latest cross-section + exact per-stock TreeSHAP contributions (computed ONCE!)
-        _emit("正在执行 6-Seed LightGBM 截面推理与 TreeSHAP 归因...", 0.60)
+        # Score latest cross-section + exact per-stock additive SHAP contributions
+        _emit("正在执行多周期异构模型截面推理与精确可加 SHAP 归因..." if is_v5 else "正在执行 6-Seed LightGBM 截面推理与 TreeSHAP 归因...", 0.60)
+        feat_source = v5_feat.features_42 if (is_v5 and v5_feat is not None) else f_run.std
         latest_df = build_ml_dataset(
-            f_run.std,
+            feat_source,
             f_run.universe.eligible,
             fwd_excess=None,
             feature_names=feats,
@@ -184,42 +222,62 @@ class RecommendationEngine:
         if latest_df.empty:
             raise ValueError(f"No eligible stocks with standardized factors on {latest_str}")
 
-        scorer = LGBMScorer(LGBMConfig(mode=model_meta.get("model_type", "lambdarank"), feature_names=feats))
-        scores_arr, shap_df = scorer.predict_with_shap(latest_df, booster)
+        if is_v5 and isinstance(booster, V5HeteroEnsembleModel):
+            scores_arr, shap_df = booster.predict_df_with_shap(latest_df)
+            scorer = None
+        else:
+            scorer = LGBMScorer(LGBMConfig(mode=model_meta.get("model_type", "lambdarank"), feature_names=feats))
+            scores_arr, shap_df = scorer.predict_with_shap(latest_df, booster)
         latest_df = latest_df.copy()
         latest_df["score"] = scores_arr
 
         score_series = pd.Series(scores_arr, index=latest_df["ts_code"].to_numpy())
-        z_h120_df, z_r20_df = compute_bull_momentum_zscores(panel, f_run.universe.eligible)
-        z_dl250_df, z_bp250_df = compute_non_bull_lowpos_zscores(panel, f_run.universe.eligible)
-        live_regime_label = str(regime_info["regime"])
-        if live_regime_label == "OFFENSIVE":
-            score_series = apply_bull_momentum_overlay(
-                scores=score_series,
-                regime=live_regime_label,
-                z_h120_row=z_h120_df.loc[latest_dt],
-                z_r20_row=z_r20_df.loc[latest_dt],
-                w_h120=DEFAULT_BULL_MOM_H120_WEIGHT,
-                w_r20=DEFAULT_BULL_MOM_RET20_WEIGHT,
-            )
-            latest_df["score"] = score_series.to_numpy()
-        else:
-            score_series = apply_non_bull_lowpos_overlay(
-                scores=score_series,
-                regime=live_regime_label,
-                z_dl250_row=z_dl250_df.loc[latest_dt],
-                z_bp250_row=z_bp250_df.loc[latest_dt],
-                w_dl250=DEFAULT_NON_BULL_DL250_WEIGHT,
-                w_bp250=DEFAULT_NON_BULL_BP250_WEIGHT,
-            )
-            latest_df["score"] = score_series.to_numpy()
         shap_by_code = shap_df.copy()
         shap_by_code.index = latest_df["ts_code"].to_numpy()
+        live_regime_label = str(regime_info["regime"])
+        live_style_mode = str(regime_info.get("style_mode", "ALL_CAP"))
+        if is_v5 and v5_feat is not None:
+            # V5-P10: Route to L3_DivQualTrend exclusively on LARGE_CAP_RESCUE days & emit exact L3 attributions!
+            if live_style_mode == "LARGE_CAP_RESCUE":
+                l3_row = compute_l3_rescue_scores(v5_feat.raw_style_z, pd.DatetimeIndex([latest_dt]), score_series.index).loc[latest_dt]
+                score_series = l3_row.reindex(score_series.index).fillna(0.0)
+                latest_df["score"] = score_series.to_numpy()
+                l3_cols = ["raw_z_div_yield", "raw_z_qv", "raw_z_sharpe60", "raw_z_high250"]
+                l3_attr = pd.DataFrame(0.0, index=score_series.index, columns=l3_cols)
+                for col in l3_cols:
+                    if col in v5_feat.raw_style_z and latest_dt in v5_feat.raw_style_z[col].index:
+                        l3_attr[col] = 0.25 * v5_feat.raw_style_z[col].loc[latest_dt].reindex(score_series.index).fillna(0.0)
+                shap_by_code = l3_attr
+            z_h120_df = z_r20_df = z_dl250_df = z_bp250_df = None
+        else:
+            z_h120_df, z_r20_df = compute_bull_momentum_zscores(panel, f_run.universe.eligible)
+            z_dl250_df, z_bp250_df = compute_non_bull_lowpos_zscores(panel, f_run.universe.eligible)
+            if live_regime_label == "OFFENSIVE":
+                score_series = apply_bull_momentum_overlay(
+                    scores=score_series,
+                    regime=live_regime_label,
+                    z_h120_row=z_h120_df.loc[latest_dt],
+                    z_r20_row=z_r20_df.loc[latest_dt],
+                    w_h120=DEFAULT_BULL_MOM_H120_WEIGHT,
+                    w_r20=DEFAULT_BULL_MOM_RET20_WEIGHT,
+                )
+                latest_df["score"] = score_series.to_numpy()
+            else:
+                score_series = apply_non_bull_lowpos_overlay(
+                    scores=score_series,
+                    regime=live_regime_label,
+                    z_dl250_row=z_dl250_df.loc[latest_dt],
+                    z_bp250_row=z_bp250_df.loc[latest_dt],
+                    w_dl250=DEFAULT_NON_BULL_DL250_WEIGHT,
+                    w_bp250=DEFAULT_NON_BULL_BP250_WEIGHT,
+                )
+                latest_df["score"] = score_series.to_numpy()
 
-        # Current holdings & account equity (for small-capital A-share 100-share lot sizing awareness)
+        # Current holdings, account equity & live drawdown fuse state
         with self.sqlite.session_scope() as session:
             acct_row = session.get(PaperAccount, account_id)
             acct_equity = float(acct_row.total_equity) if acct_row is not None else 0.0
+            acct_fuse = str(acct_row.fuse_status) if acct_row is not None else "NORMAL"
             pos_rows = session.query(PaperPosition).filter(PaperPosition.account_id == account_id).all()
         held_map = {p.ts_code: p for p in pos_rows if p.total_shares > 0}
         held_set = set(held_map.keys())
@@ -234,7 +292,12 @@ class RecommendationEngine:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Single-pass live quote fetch failed, falling back to DuckDB EOD close: %s", exc)
                 live_quotes = None
-        _emit("正在执行动态持有过滤、风控仓位校验与风险平价优化...", 0.84)
+        _emit(
+            "正在执行 V5 4批错峰轮动、高波过滤与 Score×逆波加权..."
+            if is_v5
+            else "正在执行动态持有过滤、风控仓位校验与风险平价优化...",
+            0.84,
+        )
 
         # Optional live quote price overlay (real Top-100 snapshot!)
         quote_map: dict[str, dict] = {}
@@ -279,38 +342,54 @@ class RecommendationEngine:
 
         base_cfg = portfolio_config or PortfolioConfig(buffer_rank=dyn_cfg.buffer_rank if use_dynamic_holding else 25)
         target_exp = float(regime_info["target_exposure"])
+        eff_max_single = float(base_cfg.max_single_weight)
+        # Align recommended exposure & single-stock cap with active RiskMiddleware drawdown fuse!
+        if acct_fuse == "HALTED":
+            target_exp = 0.0
+        elif acct_fuse == "WARNING":
+            target_exp = round(target_exp * DEFAULT_WARN_EXPOSURE_MULT, 4)
+            eff_max_single = round(eff_max_single * DEFAULT_WARN_EXPOSURE_MULT, 4)
+
         regime_label = str(regime_info["regime"])
         eff_holdings = base_cfg.target_holdings
         eligible_for_sel = f_run.universe.eligible.loc[latest_dt].copy()
+        # Vectorized price series (avoids 8,000+ scalar .loc lookups)
+        close_row = panel.close.loc[latest_dt].reindex(eligible_for_sel.index).astype(float)
+        if quote_map:
+            live_px_s = pd.Series(
+                {c: float(q["last_price"]) for c, q in quote_map.items() if pd.notna(q.get("last_price")) and float(q["last_price"]) > 0}
+            )
+            raw_px_s = live_px_s.reindex(eligible_for_sel.index).combine_first(close_row).fillna(0.0)
+        else:
+            raw_px_s = close_row.fillna(0.0)
+        is_held_s = pd.Series(eligible_for_sel.index.isin(held_set), index=eligible_for_sel.index)
+
         if DEFAULT_MIN_PRICE > 0.0:
-            raw_px_s = pd.Series({c: _ref_price(c) for c in eligible_for_sel.index})
-            is_held_s = pd.Series([c in held_set for c in eligible_for_sel.index], index=eligible_for_sel.index)
             eligible_for_sel = eligible_for_sel & ((raw_px_s >= DEFAULT_MIN_PRICE) | is_held_s)
+        if DEFAULT_MIN_MCAP_YI > 0.0 and latest_dt in panel.total_mv.index:
+            mcap_yi_s = (panel.total_mv.loc[latest_dt].reindex(eligible_for_sel.index) / 1e8).fillna(0.0)
+            eligible_for_sel = eligible_for_sel & ((mcap_yi_s >= DEFAULT_MIN_MCAP_YI) | is_held_s)
         min_mcap_q = float(regime_info.get("min_mcap_quantile") or 0.0)
         if min_mcap_q > 0.0 and latest_dt in f_run.universe.mcap_pct_rank.index:
             mcap_ok = f_run.universe.mcap_pct_rank.loc[latest_dt].reindex(eligible_for_sel.index) >= min_mcap_q
             eligible_for_sel = eligible_for_sel & mcap_ok.fillna(False)
         if acct_equity > 0 and target_exp > 1e-5:
             target_budget = acct_equity * target_exp
-            min_slots_for_cap = max(1, int(np.ceil(target_exp / max(base_cfg.max_single_weight, 1e-6))))
-            # Ensure each target slot has ~10,000 CNY budget in small-capital/defensive modes so 100-share
-            # A-share lot rounding does not silently skip normal-priced top-ranked stocks
+            min_slots_for_cap = max(1, int(np.ceil(target_exp / max(eff_max_single, 1e-6))))
             if target_budget < base_cfg.target_holdings * 10_000.0:
                 eff_holdings = max(
                     min_slots_for_cap,
                     min(base_cfg.target_holdings, max(2, int(round(target_budget / 10_000.0)))),
                 )
-            # Never force-liquidate newly bought holdings just because small equity drift crossed a rounding boundary
             if held_set and len(held_set) <= base_cfg.target_holdings:
                 eff_holdings = max(eff_holdings, len(held_set))
-            # Exclude NEW candidates whose 1-lot cost (100 shares) exceeds affordable slot cap (never blocks existing holds)
-            slot_budget = min(acct_equity * base_cfg.max_single_weight, target_budget / max(eff_holdings, 1) * 1.15)
+            # For V5 4-tranche accounts, a brand-new stock enters via 1 of 4 tranches (~1/4 of a full slot)
+            tranche_div = float(DEFAULT_N_TRANCHES) if (is_v5 and len(held_set) > 0) else 1.0
+            slot_budget = min(acct_equity * eff_max_single, (target_budget / max(eff_holdings, 1)) / tranche_div * 1.15)
             max_lot_px = slot_budget / 100.0
             if max_lot_px > 0:
-                px_series = pd.Series({c: _ref_price(c) for c in eligible_for_sel.index})
-                affordable = (px_series > 0) & (px_series <= max_lot_px)
-                is_held = pd.Series([c in held_set for c in eligible_for_sel.index], index=eligible_for_sel.index)
-                filtered = eligible_for_sel & (affordable | is_held)
+                affordable = (raw_px_s > 0) & (raw_px_s <= max_lot_px)
+                filtered = eligible_for_sel & (affordable | is_held_s)
                 if int(filtered.sum()) >= eff_holdings:
                     eligible_for_sel = filtered
 
@@ -318,7 +397,7 @@ class RecommendationEngine:
             top_candidates=base_cfg.top_candidates,
             target_holdings=eff_holdings,
             buffer_rank=base_cfg.buffer_rank,
-            max_single_weight=base_cfg.max_single_weight,
+            max_single_weight=eff_max_single,
             max_industry_weight=base_cfg.max_industry_weight,
             weight_method=base_cfg.weight_method,
             cov_window=base_cfg.cov_window,
@@ -329,8 +408,150 @@ class RecommendationEngine:
         hold_reasons: dict[str, str] = {}
         sell_reasons: dict[str, str] = {}
         buy_reasons: dict[str, str] = {}
+        signal_date_str = str(regime_info.get("trade_date") or latest_str)
 
-        if use_dynamic_holding:
+        if is_v5 and v5_feat is not None:
+            # Champion V5-P10 Aggressive: 4-Tranche 20d Netted Rotation + CasinoFilter (vol<=75%) + Score x InvVol
+            v20_ann_row = v5_feat.vol20_ann.loc[latest_dt]
+            v20_pct_row = v5_feat.vol20_pct.loc[latest_dt]
+            elig_scores = score_series[eligible_for_sel.reindex(score_series.index).fillna(False)].dropna()
+            ordered_codes = elig_scores.sort_values(ascending=False).index.tolist()
+            rank_map = {c: i + 1 for i, c in enumerate(ordered_codes)}
+            s_mu = float(elig_scores.mean()) if len(elig_scores) else 0.0
+            s_sd = float(elig_scores.std()) if len(elig_scores) > 1 else 1.0
+            s_sd = s_sd if (np.isfinite(s_sd) and s_sd > 1e-9) else 1.0
+
+            n_tranches = DEFAULT_N_TRANCHES
+            step_days = DEFAULT_TRANCHE_STEP_DAYS
+            h_per_t = eff_holdings
+            buf_rk = DEFAULT_BUFFER_RANK
+            max_v_pct = DEFAULT_MAX_VOL_PCT
+            keep_v_cap = min(1.0, max_v_pct + DEFAULT_KEEP_VOL_PCT_PAD)
+            max_names_per_ind = max(2, int(np.ceil(p_cfg.max_industry_weight / max(p_cfg.max_single_weight, 1e-6))) + 1)
+
+            def _select_tranche_v5(cur_codes: set[str]) -> dict[str, float]:
+                sel_t: list[str] = []
+                icnt: dict[str, int] = {}
+                kept = sorted([c for c in cur_codes if rank_map.get(c, 9999) <= buf_rk], key=lambda c: rank_map[c])
+                for c in kept:
+                    if len(sel_t) >= h_per_t:
+                        break
+                    vp = float(v20_pct_row.get(c, np.nan)) if c in v20_pct_row.index else np.nan
+                    if np.isfinite(vp) and vp > keep_v_cap:
+                        continue
+                    ind = str(industries.get(c, "未分类"))
+                    if icnt.get(ind, 0) < max_names_per_ind:
+                        sel_t.append(c); icnt[ind] = icnt.get(ind, 0) + 1
+                cand_lim = max(40, h_per_t * 4)
+                for c in ordered_codes[:cand_lim]:
+                    if len(sel_t) >= h_per_t:
+                        break
+                    if c in sel_t or not bool(tech.passed.loc[latest_dt].get(c, False)):
+                        continue
+                    vp = float(v20_pct_row.get(c, np.nan)) if c in v20_pct_row.index else np.nan
+                    if np.isfinite(vp) and vp > max_v_pct:
+                        continue
+                    ind = str(industries.get(c, "未分类"))
+                    if icnt.get(ind, 0) < max_names_per_ind:
+                        sel_t.append(c); icnt[ind] = icnt.get(ind, 0) + 1
+                if not sel_t:
+                    return {}
+                z_vals = np.array([np.clip((float(elig_scores.get(c, 0.0)) - s_mu) / s_sd, -2.5, 3.5) for c in sel_t], dtype=float)
+                z_rel = z_vals - float(np.mean(z_vals))
+                v_vals = np.array(
+                    [
+                        float(v20_ann_row.get(c, 0.35))
+                        if (c in v20_ann_row.index and np.isfinite(v20_ann_row.get(c, np.nan)) and float(v20_ann_row.get(c, 0.0)) > 0.05)
+                        else 0.35
+                        for c in sel_t
+                    ],
+                    dtype=float,
+                )
+                raw_w = np.exp(DEFAULT_SCORE_ALPHA * z_rel) / np.power(v_vals, DEFAULT_INV_VOL_BETA)
+                w_sum = float(np.sum(raw_w))
+                if w_sum <= 1e-12:
+                    raw_w = np.ones(len(sel_t), dtype=float)
+                    w_sum = float(len(sel_t))
+                return {c: float(w / w_sum) for c, w in zip(sel_t, raw_w)}
+
+            # Load persistent 4-tranche state for this account
+            with self.sqlite.session_scope() as session:
+                ts_row = session.get(TrancheState, account_id)
+                if ts_row is not None and ts_row.tranches_json:
+                    tranches: list[dict[str, float]] = json.loads(ts_row.tranches_json)
+                    t_counter = int(ts_row.tranche_counter or 0)
+                    last_rot = str(ts_row.last_rotate_date or "")
+                else:
+                    tranches = []
+                    t_counter = 0
+                    last_rot = ""
+
+            rotated_now = False
+            pending_tranche_commit: dict | None = None
+            if len(tranches) != n_tranches or not any(tranches) or not held_set:
+                init_w = _select_tranche_v5(set())
+                tranches = [dict(init_w) for _ in range(n_tranches)]
+                t_counter = 1
+                rotated_now = True
+            elif last_rot != signal_date_str:
+                days_since = step_days
+                if last_rot:
+                    try:
+                        d_last = pd.to_datetime(last_rot).date()
+                        d_now = pd.to_datetime(signal_date_str).date()
+                        days_since = count_open_days_between(self.db, d_last, d_now)
+                    except Exception:  # noqa: BLE001
+                        days_since = step_days
+                if days_since >= step_days:
+                    slot = t_counter % n_tranches
+                    tranches[slot] = _select_tranche_v5(set(tranches[slot].keys()))
+                    t_counter += 1
+                    rotated_now = True
+
+            if rotated_now and target_exp > 1e-6:
+                pending_tranche_commit = {
+                    "n_tranches": n_tranches,
+                    "step_days": step_days,
+                    "tranche_counter": t_counter,
+                    "tranches": tranches,
+                    "last_rotate_date": signal_date_str,
+                    "last_target_exp": float(target_exp),
+                }
+                if persist and commit_tranche:
+                    self.commit_tranche_state(account_id, pending_tranche_commit)
+
+            # Aggregate across active tranches, scale by target_exp * equity_budget_scale & project onto 12%/25% caps
+            eff_exp = min(0.98, target_exp * DEFAULT_EQUITY_BUDGET_SCALE)
+            agg: dict[str, float] = {}
+            active_k = sum(1 for tr in tranches if tr)
+            if active_k > 0 and eff_exp > 1e-6:
+                for tr in tranches:
+                    for c, w in tr.items():
+                        agg[c] = agg.get(c, 0.0) + w / active_k
+            if agg and eff_exp > 1e-6:
+                c_list = sorted(agg.keys())
+                raw_w = np.array([agg[c] for c in c_list], dtype=float)
+                ind_list = [str(industries.get(c, "未分类")) for c in c_list]
+                proj_w = _project_constraints(raw_w, ind_list, eff_exp, p_cfg.max_single_weight, p_cfg.max_industry_weight)
+                target_weights = {c: round(float(w), 6) for c, w in zip(c_list, proj_w) if w > 1e-4}
+            else:
+                target_weights = {}
+
+            selected = sorted(target_weights.keys(), key=lambda c: (-target_weights[c], rank_map.get(c, 9999)))
+            mode_tag = "L3红利质量趋势大盘救生艇" if live_style_mode == "LARGE_CAP_RESCUE" else "V5-P10 42因子异构·4批错峰"
+            for c in selected:
+                rk = rank_map.get(c, 0)
+                vp_val = float(v20_pct_row.get(c, np.nan)) if c in v20_pct_row.index else np.nan
+                vp_txt = f"，低波分位 {vp_val:.0%}" if np.isfinite(vp_val) else ""
+                if c in held_set:
+                    hold_reasons[c] = f"{mode_tag} 续持（排名 #{rk}{vp_txt}，Score×逆波权重 {target_weights[c]:.1%}）"
+                else:
+                    buy_reasons[c] = f"{mode_tag} 买入（排名 #{rk}{vp_txt}，通过高波赌场过滤与防追高共振）"
+            for c in held_set:
+                if c not in target_weights:
+                    sell_reasons[c] = f"{mode_tag} 4批错峰到期调出（当前排名 #{rank_map.get(c, 999)}）"
+            stopped_out = set()
+        elif use_dynamic_holding:
             # Compute live trading-day holding duration & consecutive weak-rank streak for existing holdings
             today_d = today_cn()
             held_states: dict[str, HeldPositionState] = {}
@@ -463,13 +684,14 @@ class RecommendationEngine:
                 industries=industries,
             )
 
-        target_weights = solve_portfolio_weights(
-            selected=selected,
-            returns_window=panel.returns,
-            industries=industries,
-            target_exposure=target_exp,
-            config=p_cfg,
-        )
+        if not (is_v5 and v5_feat is not None):
+            target_weights = solve_portfolio_weights(
+                selected=selected,
+                returns_window=panel.returns,
+                industries=industries,
+                target_exposure=target_exp,
+                config=p_cfg,
+            )
 
         def _top3_factors(code: str) -> list[dict]:
             if code not in shap_by_code.index:
@@ -477,16 +699,22 @@ class RecommendationEngine:
             s_row = shap_by_code.loc[code]
             ordered = s_row.reindex(s_row.abs().sort_values(ascending=False).index)
             items = []
+            raw_pool = {**f_run.factors.raw, **(v5_feat.raw_extra if v5_feat is not None else {})}
+            std_pool = (
+                {**v5_feat.features_42, **v5_feat.raw_style_z}
+                if (is_v5 and v5_feat is not None)
+                else f_run.std
+            )
             for fname in ordered.index[:3]:
-                meta = FACTOR_META_MAP.get(fname, {})
+                meta = get_factor_meta(str(fname))
                 raw_v = (
-                    float(f_run.factors.raw[fname].loc[latest_dt, code])
-                    if fname in f_run.factors.raw and code in f_run.factors.raw[fname].columns and pd.notna(f_run.factors.raw[fname].loc[latest_dt, code])
+                    float(raw_pool[fname].loc[latest_dt, code])
+                    if fname in raw_pool and code in raw_pool[fname].columns and pd.notna(raw_pool[fname].loc[latest_dt, code])
                     else None
                 )
                 std_v = (
-                    float(f_run.std[fname].loc[latest_dt, code])
-                    if fname in f_run.std and code in f_run.std[fname].columns and pd.notna(f_run.std[fname].loc[latest_dt, code])
+                    float(std_pool[fname].loc[latest_dt, code])
+                    if fname in std_pool and code in std_pool[fname].columns and pd.notna(std_pool[fname].loc[latest_dt, code])
                     else None
                 )
                 items.append({
@@ -500,11 +728,14 @@ class RecommendationEngine:
             return items
 
         recommendations: list[dict] = []
-        signal_date_str = str(regime_info.get("trade_date") or latest_str)
 
-        # 1) BUY & HOLD targets (if target_exposure == 0 on extreme crash day, still surface Top-5
-        #    candidates with 0% weight & full SHAP/technical attribution so investor sees clear watch cards)
-        display_codes = selected if selected else list(score_series.sort_values(ascending=False).index[:5])
+        # 1) BUY & HOLD targets (if target_exposure == 0 on extreme crash/HALTED day, surface Top-5
+        #    non-held watch candidates with 0% weight so held positions only emit SELL, never duplicate HOLD+SELL)
+        display_codes = (
+            selected
+            if selected
+            else [c for c in score_series.sort_values(ascending=False).index if c not in held_set][:5]
+        )
         for code in display_codes:
             tw = target_weights.get(code, 0.0)
             if tw <= 1e-5 and target_exp > 1e-5:
@@ -630,7 +861,26 @@ class RecommendationEngine:
             model_version_id=model_meta["version_id"],
             recommendations=recommendations,
             top_candidates_codes=top_candidates,
+            model_type="v5_hetero" if is_v5 else str(model_meta.get("model_type", "regression")),
+            pending_tranche_commit=pending_tranche_commit if (is_v5 and v5_feat is not None) else None,
         )
+
+    def commit_tranche_state(self, account_id: str, payload: dict | None) -> bool:
+        """Persist virtual 4-tranche rotation state (called strictly AFTER rebalance order execution)."""
+        if not payload:
+            return False
+        with self.sqlite.session_scope() as session:
+            ts_row = session.get(TrancheState, account_id)
+            if ts_row is None:
+                ts_row = TrancheState(account_id=account_id)
+                session.add(ts_row)
+            ts_row.n_tranches = int(payload["n_tranches"])
+            ts_row.step_days = int(payload["step_days"])
+            ts_row.tranche_counter = int(payload["tranche_counter"])
+            ts_row.tranches_json = json.dumps(payload["tranches"], ensure_ascii=False)
+            ts_row.last_rotate_date = str(payload["last_rotate_date"])
+            ts_row.last_target_exp = float(payload["last_target_exp"])
+        return True
 
     def get_latest_persisted(self) -> list[dict]:
         with self.sqlite.session_scope() as session:

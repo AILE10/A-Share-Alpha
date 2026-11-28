@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Progress, Spin, Tag, Tooltip, message } from 'antd';
 import {
   ArrowRightOutlined,
@@ -62,6 +62,8 @@ export const DailyWorkflowCard: React.FC<DailyWorkflowCardProps> = ({
   onStepCompleted,
 }) => {
   const [wf, setWf] = useState<DailyWorkflowState | null>(initialWorkflow);
+  const tradeDateRef = useRef<string>(initialWorkflow?.trade_date || '');
+  tradeDateRef.current = wf?.trade_date || '';
   const [loadingInitial, setLoadingInitial] = useState<boolean>(!initialWorkflow);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -121,6 +123,10 @@ export const DailyWorkflowCard: React.FC<DailyWorkflowCardProps> = ({
   const { connected: wsConnected } = useAlphaWebSocket((evt) => {
     if (evt.channel === 'workflow_step' && evt.payload?.step_key) {
       const p = evt.payload;
+      if (p.trade_date && tradeDateRef.current && p.trade_date !== tradeDateRef.current) {
+        void fetchWorkflow(false);
+        return;
+      }
       setWf((prev) => {
         if (!prev) return prev;
         const steps = prev.steps.map((s) =>
@@ -289,15 +295,18 @@ export const DailyWorkflowCard: React.FC<DailyWorkflowCardProps> = ({
       {/* 5-Step Connected Visual Flowchart */}
       <div className="grid grid-cols-1 md:grid-cols-5 gap-3 items-stretch">
         {wf.steps.map((step, idx) => {
-          const isRunningNow = runningStepKey === step.step_key || step.status === 'RUNNING';
+          const isTaskAttached = runningStepKey === step.step_key && Boolean(activeTask);
+          const isRunningNow = isTaskAttached || step.status === 'RUNNING';
           const effStatus = isRunningNow ? 'RUNNING' : step.status;
           const livePct = isRunningNow
-            ? Math.max(8, Math.round((activeTask?.pct ?? step.pct ?? 0.25) * 100))
+            ? isTaskAttached
+              ? Math.min(99, Math.max(8, Math.round(activeTask!.pct)))
+              : Math.min(99, Math.max(8, Math.round((step.pct ?? 0.25) * 100)))
             : effStatus === 'DONE'
               ? 100
               : 0;
           const liveSummary =
-            isRunningNow && activeTask?.stage ? activeTask.stage : step.summary;
+            isTaskAttached && activeTask?.stage ? activeTask.stage : step.summary;
 
           const cardBorder =
             effStatus === 'RUNNING'

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+from typing import Annotated
+
 import numpy as np
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
@@ -29,35 +31,36 @@ def _sample_codes() -> list[str] | None:
 
 @router.get("/latest")
 def get_latest_signals() -> dict:
+    """Strictly read-only & fast latest signals lookup (never blocks HTTP GET on full-market scoring)."""
     db = get_duckdb()
     sqlite = get_sqlite_db()
     rec_eng = RecommendationEngine(db, sqlite)
     items = rec_eng.get_latest_persisted()
-    if not items:
-        bundle = rec_eng.generate(codes=_sample_codes(), persist=True, broadcast=False)
-        items = bundle.recommendations
-        regime = bundle.regime
-        model_vid = bundle.model_version_id
-    else:
-        reg_df = db.query_df("SELECT * FROM market_regime_daily ORDER BY trade_date DESC LIMIT 1")
-        regime = (
-            {
-                "trade_date": str(pd.to_datetime(reg_df.iloc[0]["trade_date"]).date()),
-                "regime": str(reg_df.iloc[0]["regime"]),
-                "target_exposure": float(reg_df.iloc[0]["target_exposure"]),
-                "style_mode": str(reg_df.iloc[0]["style_mode"]) if ("style_mode" in reg_df.columns and pd.notna(reg_df.iloc[0]["style_mode"])) else "ALL_CAP",
-                "breadth_above_ma20": float(reg_df.iloc[0]["breadth_above_ma20"]),
-                "is_realtime": False,
-            }
-            if not reg_df.empty
-            else {}
-        )
-        rt_snap = get_realtime_regime_service().get_cached(max_age_seconds=900.0)
-        if rt_snap and rt_snap.get("trade_date", "") >= regime.get("trade_date", ""):
-            regime = {**regime, **rt_snap}
-        active = rec_eng.registry.get_active()
-        model_vid = active["version_id"] if active else ""
-    return to_jsonable({"regime": regime, "model_version_id": model_vid, "items": items})
+    reg_df = db.query_df("SELECT * FROM market_regime_daily ORDER BY trade_date DESC LIMIT 1")
+    regime = (
+        {
+            "trade_date": str(pd.to_datetime(reg_df.iloc[0]["trade_date"]).date()),
+            "regime": str(reg_df.iloc[0]["regime"]),
+            "target_exposure": float(reg_df.iloc[0]["target_exposure"]),
+            "style_mode": str(reg_df.iloc[0]["style_mode"]) if ("style_mode" in reg_df.columns and pd.notna(reg_df.iloc[0]["style_mode"])) else "ALL_CAP",
+            "min_mcap_quantile": float(reg_df.iloc[0]["min_mcap_quantile"]) if ("min_mcap_quantile" in reg_df.columns and pd.notna(reg_df.iloc[0]["min_mcap_quantile"])) else 0.0,
+            "breadth_above_ma20": float(reg_df.iloc[0]["breadth_above_ma20"]),
+            "is_realtime": False,
+        }
+        if not reg_df.empty
+        else {}
+    )
+    rt_snap = get_realtime_regime_service().get_cached(max_age_seconds=900.0)
+    if rt_snap and rt_snap.get("trade_date", "") >= regime.get("trade_date", ""):
+        regime = {**regime, **rt_snap}
+    active = rec_eng.registry.get_active()
+    model_vid = active["version_id"] if active else ""
+    return to_jsonable({
+        "regime": regime,
+        "model_version_id": model_vid,
+        "items": items,
+        "needs_refresh": len(items) == 0,
+    })
 
 
 def _run_signals_refresh(fetch_live_quotes: bool = True, progress_cb=None) -> dict:
@@ -107,8 +110,8 @@ def refresh_signals_async(fetch_live_quotes: bool = True) -> dict:
 
 
 @router.get("/kline/{ts_code}")
-def get_stock_kline(ts_code: str, limit: int = Query(default=160, ge=30, le=500)) -> dict:
-    """Return K-line OHLCV (unadjusted for exact price levels & stop lines), MA5/10/20/60, MACD,
+def get_stock_kline(ts_code: str, limit: Annotated[int, Query(ge=30, le=500)] = 160) -> dict:
+    """Return front-adjusted (QFQ) K-line OHLCV, MA5/10/20/60, MACD, ATR14,
     historical paper trade markers, and current recommendation stop-loss / take-profit lines."""
     code = normalize_ts_code(ts_code)
     db = get_duckdb()
@@ -128,7 +131,17 @@ def get_stock_kline(ts_code: str, limit: int = Query(default=160, ge=30, le=500)
     industry = str(basic.iloc[0]["sw_l1_name"]) if not basic.empty else "未分类"
 
     bars["trade_date"] = pd.to_datetime(bars["trade_date"])
-    c = bars["close"].astype(float)
+    # Guardrail #2: compute QFQ (front-adjusted) OHLC/MA/MACD/ATR so current price & stop lines match
+    # live market prices identically while completely eliminating ex-dividend / split discontinuities!
+    adj = pd.to_numeric(bars["adj_factor"], errors="coerce").ffill().bfill().fillna(1.0).astype(float)
+    latest_adj = float(adj.iloc[-1]) if len(adj) and float(adj.iloc[-1]) > 0 else 1.0
+    qfq_scale = adj / latest_adj
+    bars["q_open"] = bars["open"].astype(float) * qfq_scale
+    bars["q_high"] = bars["high"].astype(float) * qfq_scale
+    bars["q_low"] = bars["low"].astype(float) * qfq_scale
+    c = bars["close"].astype(float) * qfq_scale
+    bars["q_close"] = c
+
     bars["ma5"] = c.rolling(5, min_periods=5).mean()
     bars["ma10"] = c.rolling(10, min_periods=10).mean()
     bars["ma20"] = c.rolling(20, min_periods=15).mean()
@@ -140,11 +153,11 @@ def get_stock_kline(ts_code: str, limit: int = Query(default=160, ge=30, le=500)
     bars["macd_dea"] = bars["macd_dif"].ewm(span=9, adjust=False).mean()
     bars["macd_hist"] = (bars["macd_dif"] - bars["macd_dea"]) * 2.0
 
-    # ATR(14) on raw prices for visual stop-loss band
+    # ATR(14) on QFQ prices for clean ex-right-continuous visual stop-loss band
     prev_c = c.shift(1)
     tr = np.maximum(
-        bars["high"] - bars["low"],
-        np.maximum((bars["high"] - prev_c).abs(), (bars["low"] - prev_c).abs()),
+        bars["q_high"] - bars["q_low"],
+        np.maximum((bars["q_high"] - prev_c).abs(), (bars["q_low"] - prev_c).abs()),
     )
     bars["atr14"] = tr.rolling(14, min_periods=10).mean()
     tail = bars.tail(limit).reset_index(drop=True)
@@ -152,10 +165,10 @@ def get_stock_kline(ts_code: str, limit: int = Query(default=160, ge=30, le=500)
     candles = [
         {
             "time": str(r["trade_date"].date()),
-            "open": round(float(r["open"]), 2),
-            "high": round(float(r["high"]), 2),
-            "low": round(float(r["low"]), 2),
-            "close": round(float(r["close"]), 2),
+            "open": round(float(r["q_open"]), 2),
+            "high": round(float(r["q_high"]), 2),
+            "low": round(float(r["q_low"]), 2),
+            "close": round(float(r["q_close"]), 2),
             "volume": round(float(r["volume"]), 0),
             "amount": round(float(r["amount"]), 2) if pd.notna(r["amount"]) else 0.0,
             "ma5": round(float(r["ma5"]), 2) if pd.notna(r["ma5"]) else None,
@@ -214,10 +227,24 @@ def get_stock_kline(ts_code: str, limit: int = Query(default=160, ge=30, le=500)
             .order_by(PaperOrder.created_at.asc())
             .all()
         )
+        first_candle_time = candles[0]["time"] if candles else ""
+        last_candle_time = candles[-1]["time"] if candles else ""
         for o in orders:
-            t_str = o.created_at.strftime("%Y-%m-%d") if o.created_at else (candles[-1]["time"] if candles else "")
-            if t_str not in candle_dates and candles:
-                t_str = candles[-1]["time"]
+            t_str = o.created_at.strftime("%Y-%m-%d") if o.created_at else last_candle_time
+            if not candles:
+                continue
+            # Drop historical orders older than the displayed K-line window (never pile them onto today!)
+            if t_str < first_candle_time:
+                continue
+            if t_str not in candle_dates:
+                if t_str > last_candle_time:
+                    t_str = last_candle_time
+                else:
+                    # Snap to nearest prior trading candle inside the window
+                    prior = [cd["time"] for cd in candles if cd["time"] <= t_str]
+                    if not prior:
+                        continue
+                    t_str = prior[-1]
             markers.append({
                 "time": t_str,
                 "position": "belowBar" if o.side == "BUY" else "aboveBar",

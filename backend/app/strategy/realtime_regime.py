@@ -47,6 +47,7 @@ class _BaselineCache:
     sum_19d: dict[str, float]
     cnt_19d: dict[str, int]
     last_adj: dict[str, float]
+    last_close: dict[str, float]
     idx_sum_19: float
     idx_cnt_19: int
     idx_sum_59: float
@@ -137,12 +138,18 @@ class RealtimeRegimeService:
         with self._lock:
             if self._latest_snapshot is None:
                 return None
-            # Outside active trading hours, keep the latest closing snapshot cached instead of
-            # expiring and regressing the UI back to an older DuckDB date.
-            eff_max_age = max_age_seconds if is_trading_session() else None
+            snap = self._latest_snapshot
+            now_dt = now_cn()
+            snap_date = str(snap.get("trade_date", ""))
+            snap_time = str(snap.get("quote_time", ""))
+            # Expire pre-15:00 intraday snapshot once post-close (15:01+) arrives on the same trading day
+            if snap_date == now_dt.date().isoformat() and now_dt.hour >= 15 and snap_time < "15:00:00":
+                return None
+            # During active Mon-Fri trading session, enforce freshness TTL; outside session keep closing snapshot
+            eff_max_age = max_age_seconds if is_trading_session(now_dt) else None
             if eff_max_age is not None and (time.monotonic() - self._latest_mono) > eff_max_age:
                 return None
-            return dict(self._latest_snapshot)
+            return dict(snap)
 
     def _get_watermark(self, db: DuckDBClient) -> tuple:
         row = db.query_df(
@@ -228,6 +235,7 @@ class RealtimeRegimeService:
                 SELECT
                     ts_code,
                     trade_date,
+                    close,
                     close * COALESCE(adj_factor, 1.0) AS hfq_close,
                     COALESCE(adj_factor, 1.0) AS adj_factor,
                     ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY trade_date DESC) AS rn
@@ -238,7 +246,8 @@ class RealtimeRegimeService:
                 ts_code,
                 SUM(hfq_close) AS sum_19d,
                 COUNT(*) AS cnt_19d,
-                MAX(CASE WHEN rn = 1 THEN adj_factor END) AS last_adj
+                MAX(CASE WHEN rn = 1 THEN adj_factor END) AS last_adj,
+                MAX(CASE WHEN rn = 1 THEN close END) AS last_close
             FROM recent
             WHERE rn <= 19
             GROUP BY ts_code
@@ -250,6 +259,7 @@ class RealtimeRegimeService:
         sum_19d = dict(zip(codes, bars_df["sum_19d"].astype(float).tolist()))
         cnt_19d = dict(zip(codes, bars_df["cnt_19d"].astype(int).tolist()))
         last_adj = dict(zip(codes, bars_df["last_adj"].astype(float).tolist()))
+        last_close = dict(zip(codes, bars_df["last_close"].astype(float).tolist()))
 
         cache = _BaselineCache(
             watermark=wm,
@@ -258,6 +268,7 @@ class RealtimeRegimeService:
             sum_19d=sum_19d,
             cnt_19d=cnt_19d,
             last_adj=last_adj,
+            last_close=last_close,
             idx_sum_19=float(np.sum(tail19)),
             idx_cnt_19=int(len(tail19)),
             idx_sum_59=float(np.sum(tail59)),
@@ -290,6 +301,7 @@ class RealtimeRegimeService:
             t0 = time.monotonic()
             client_db = db or get_duckdb()
             prov = provider or AKShareProvider()
+            owns_prov = provider is None
 
             _emit("正在拉取中证1000 / 沪深300 / 上证指数实时行情...", 0.12)
             idx_quotes = fetch_realtime_index_quotes()
@@ -325,7 +337,11 @@ class RealtimeRegimeService:
 
             # Pull exact full-market real-time L1 quotes across all synced active stocks
             _emit(f"正在并发拉取全市场 {len(base.codes)} 只真股实时行情快照...", 0.48)
-            spot_df = prov._spot_tx_batch(base.codes, max_workers=max_workers)
+            try:
+                spot_df = prov._spot_tx_batch(base.codes, max_workers=max_workers)
+            finally:
+                if owns_prov:
+                    prov.close()
             if spot_df.empty:
                 raise RuntimeError("Empty full-market realtime spot response")
 
@@ -336,9 +352,15 @@ class RealtimeRegimeService:
             advancers = 0
             decliners = 0
             flat = 0
-            for code, price, vol, pct in zip(
+            pre_close_arr = (
+                spot_df["pre_close"].to_numpy(dtype=float)
+                if "pre_close" in spot_df.columns
+                else np.full(len(spot_df), np.nan, dtype=float)
+            )
+            for code, price, pre_c, vol, pct in zip(
                 spot_df["ts_code"].to_numpy(),
                 spot_df["last_price"].to_numpy(dtype=float),
+                pre_close_arr,
                 spot_df["volume"].to_numpy(dtype=float),
                 spot_df["pct_chg"].to_numpy(dtype=float),
             ):
@@ -349,7 +371,13 @@ class RealtimeRegimeService:
                 adj = base.last_adj.get(code)
                 if s19 is None or c19 is None or adj is None:
                     continue
-                live_hfq = price * adj
+                # Account for ex-dividend/split on day T via exact exchange ex-ref pre_close vs prior close
+                last_c = base.last_close.get(code)
+                eff_adj = adj
+                if last_c is not None and last_c > 0 and np.isfinite(pre_c) and pre_c > 0:
+                    if abs(last_c - pre_c) / last_c > 0.005:
+                        eff_adj = adj * (last_c / pre_c)
+                live_hfq = price * eff_adj
                 ma20_s = (s19 + live_hfq) / (c19 + 1)
                 valid_cnt += 1
                 if live_hfq > ma20_s:
@@ -403,7 +431,7 @@ class RealtimeRegimeService:
                 "trade_date": q_date_str,
                 "quote_time": q_time_str,
                 "updated_at": f"{q_date_str} {q_time_str}",
-                "is_realtime": bool(is_new_day or (now_cn().date() == live_date and now_cn().hour < 15)),
+                "is_realtime": bool(is_trading_session() and now_cn().date() == live_date),
                 "regime": regime_str,
                 "target_exposure": float(target_exp),
                 "style_mode": style_mode,

@@ -19,7 +19,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from app.api.ws_manager import ws_manager
 from app.config import get_settings
-from app.core.calendar import is_trading_session, today_cn
+from app.core.calendar import is_market_open_on, is_trading_session, today_cn
 from app.core.logging import get_logger
 from app.data.sync_service import DataSyncService
 from app.db.duckdb_client import get_duckdb
@@ -42,14 +42,7 @@ class StudioScheduler:
         self._started = False
 
     def _is_open_today(self) -> bool:
-        try:
-            db = get_duckdb()
-            val = db.query_scalar("SELECT is_open FROM trade_calendar WHERE trade_date = ?", [today_cn()])
-            if val is not None:
-                return bool(val)
-        except Exception:  # noqa: BLE001
-            pass
-        return today_cn().weekday() < 5
+        return is_market_open_on(self.paper.db, today_cn())
 
     def _job_pre_market(self) -> None:
         if not self._is_open_today():
@@ -176,6 +169,7 @@ class StudioScheduler:
                     )
             finally:
                 svc.close()
+            self.paper.mark_to_market_eod()
             self.paper.record_daily_nav()
             synced = getattr(rep, "stocks_synced", 0)
             wf.mark_done(
@@ -211,36 +205,48 @@ class StudioScheduler:
             CronTrigger(day_of_week="mon-fri", hour=9, minute=26, timezone="Asia/Shanghai"),
             id="pre_market_unlock",
             replace_existing=True,
+            coalesce=True,
+            misfire_grace_time=300,
         )
         self.scheduler.add_job(
             self._job_intraday,
             IntervalTrigger(seconds=max(30, self.settings.intraday_refresh_seconds)),
             id="intraday_top100_refresh",
             replace_existing=True,
+            coalesce=True,
+            max_instances=1,
         )
         self.scheduler.add_job(
             self._job_realtime_regime,
             IntervalTrigger(seconds=180),
             id="realtime_regime_refresh",
             replace_existing=True,
+            coalesce=True,
+            max_instances=1,
         )
         self.scheduler.add_job(
             self._job_rebalance_1440,
             CronTrigger(day_of_week="mon-fri", hour=14, minute=40, timezone="Asia/Shanghai"),
             id="rebalance_1440",
             replace_existing=True,
+            coalesce=True,
+            misfire_grace_time=300,
         )
         self.scheduler.add_job(
             self._job_post_market,
             CronTrigger(day_of_week="mon-fri", hour=15, minute=30, timezone="Asia/Shanghai"),
             id="post_market_sync",
             replace_existing=True,
+            coalesce=True,
+            misfire_grace_time=300,
         )
         self.scheduler.add_job(
             self._job_weekly_review,
             CronTrigger(day_of_week="fri", hour=16, minute=30, timezone="Asia/Shanghai"),
             id="weekly_review",
             replace_existing=True,
+            coalesce=True,
+            misfire_grace_time=600,
         )
         if self.settings.scheduler_enabled:
             self.scheduler.start()
@@ -277,5 +283,8 @@ class StudioScheduler:
 
     def stop(self) -> None:
         if self._started:
-            self.scheduler.shutdown(wait=False)
+            try:
+                self.scheduler.shutdown(wait=True)
+            except Exception:  # noqa: BLE001
+                self.scheduler.shutdown(wait=False)
             self._started = False

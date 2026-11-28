@@ -63,20 +63,26 @@ class BackgroundTaskManager:
         self._max_history = max_history
 
     def _prune_locked(self) -> None:
-        if len(self._tasks) <= self._max_history:
-            return
         finished = [
             (tid, t.started_mono)
             for tid, t in self._tasks.items()
             if t.status != "RUNNING"
         ]
         finished.sort(key=lambda x: x[1])
+        # Keep full result payload only for the 10 most recent finished tasks to cap RAM usage
+        for tid, _ in finished[:-10]:
+            t_old = self._tasks.get(tid)
+            if t_old is not None and t_old.result is not None:
+                t_old.result = None
+        if len(self._tasks) <= self._max_history:
+            return
         excess = len(self._tasks) - self._max_history
         for tid, _ in finished[:excess]:
             self._tasks.pop(tid, None)
 
-    def _broadcast(self, task: ActionTask, include_result: bool = False) -> None:
-        ws_manager.broadcast_threadsafe("action_task", task.snapshot(include_result=include_result))
+    @staticmethod
+    def _broadcast_snap(snap: dict) -> None:
+        ws_manager.broadcast_threadsafe("action_task", snap)
 
     def get(self, task_id: str) -> dict | None:
         with self._lock:
@@ -86,12 +92,12 @@ class BackgroundTaskManager:
     def list_tasks(self, kind: str | None = None, active_only: bool = False) -> list[dict]:
         with self._lock:
             items = list(self._tasks.values())
-        if kind:
-            items = [t for t in items if t.kind == kind]
-        if active_only:
-            items = [t for t in items if t.status == "RUNNING"]
-        items.sort(key=lambda t: t.started_mono, reverse=True)
-        return [t.snapshot(include_result=False) for t in items[:20]]
+            if kind:
+                items = [t for t in items if t.kind == kind]
+            if active_only:
+                items = [t for t in items if t.status == "RUNNING"]
+            items.sort(key=lambda t: t.started_mono, reverse=True)
+            return [t.snapshot(include_result=False) for t in items[:20]]
 
     def submit(
         self,
@@ -113,14 +119,15 @@ class BackgroundTaskManager:
             self._prune_locked()
             init_snap = task.snapshot(include_result=False)
 
-        self._broadcast(task, include_result=False)
+        self._broadcast_snap(init_snap)
 
         def _emit(stage: str, pct: float) -> None:
             with self._lock:
                 task.stage = stage
                 task.pct = max(0.0, min(0.99, float(pct)))
                 task.elapsed_sec = round(time.monotonic() - task.started_mono, 2)
-            self._broadcast(task, include_result=False)
+                snap = task.snapshot(include_result=False)
+            self._broadcast_snap(snap)
 
         def _runner() -> None:
             try:
@@ -132,7 +139,9 @@ class BackgroundTaskManager:
                     task.elapsed_sec = round(time.monotonic() - task.started_mono, 2)
                     task.finished_at = now_cn().isoformat()
                     task.result = to_jsonable(res)
-                self._broadcast(task, include_result=False)
+                    self._prune_locked()
+                    snap = task.snapshot(include_result=False)
+                self._broadcast_snap(snap)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Background action task %s (%s) failed", task.task_id, kind)
                 with self._lock:
@@ -141,7 +150,8 @@ class BackgroundTaskManager:
                     task.error = str(exc)
                     task.elapsed_sec = round(time.monotonic() - task.started_mono, 2)
                     task.finished_at = now_cn().isoformat()
-                self._broadcast(task, include_result=False)
+                    snap = task.snapshot(include_result=False)
+                self._broadcast_snap(snap)
 
         threading.Thread(target=_runner, daemon=True, name=f"action_{kind}").start()
         return init_snap

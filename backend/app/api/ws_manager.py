@@ -48,14 +48,21 @@ class WebSocketManager:
             ensure_ascii=False,
             default=str,
         )
-        stale: list[WebSocket] = []
-        for ws in list(self._connections):
+        conns = list(self._connections)
+        if not conns:
+            return
+
+        async def _send_one(ws: WebSocket) -> WebSocket | None:
             try:
-                await ws.send_text(envelope)
+                await asyncio.wait_for(ws.send_text(envelope), timeout=5.0)
+                return None
             except Exception:  # noqa: BLE001
-                stale.append(ws)
-        for ws in stale:
-            self._connections.discard(ws)
+                return ws
+
+        results = await asyncio.gather(*(_send_one(ws) for ws in conns), return_exceptions=True)
+        for ws, res in zip(conns, results):
+            if res is not None:
+                self._connections.discard(ws)
 
     def broadcast_threadsafe(self, channel: str, payload: Any) -> None:
         """Emit an event from APScheduler or worker threads onto FastAPI's event loop."""

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from app.core.constants import FACTOR_META_MAP
+from app.core.constants import get_factor_meta
 
 
 def _rank(a: np.ndarray) -> np.ndarray:
@@ -170,7 +170,7 @@ def analyze_factors(
         ls_ann = float((1 + ls_series).prod() ** (periods_per_year / max(1, len(ls_series))) - 1) if len(ls_series) else np.nan
         q_means = q_df[["Q1", "Q2", "Q3", "Q4", "Q5"]].mean()
         mono = float(pd.Series(q_means.to_numpy()).corr(pd.Series(np.arange(5)), method="spearman")) if q_means.notna().all() else np.nan
-        meta = FACTOR_META_MAP.get(name, {})
+        meta = get_factor_meta(name)
         summary_rows.append({
             "factor_name": name,
             "label": meta.get("label", name),

@@ -24,7 +24,7 @@ from app.broker.base import BaseBrokerAdapter, OrderReceipt, OrderRequest
 from app.core.calendar import today_cn
 from app.core.constants import DEFAULT_WARN_EXPOSURE_MULT, LOT_SIZE
 from app.core.logging import get_logger
-from app.db.models import PaperAccount, PaperPosition, RiskAuditLog, RiskConfig
+from app.db.models import PaperAccount, PaperOrder, PaperPosition, RiskAuditLog, RiskConfig
 from app.db.sqlite_client import SQLiteDatabase, get_sqlite_db
 
 logger = get_logger(__name__)
@@ -45,9 +45,19 @@ class RiskMiddleware:
     def __init__(self, sqlite_db: SQLiteDatabase | None = None) -> None:
         self.sqlite = sqlite_db or get_sqlite_db()
         self._lock = threading.Lock()
+        self._acct_locks_guard = threading.Lock()
+        self._acct_locks: dict[str, threading.RLock] = {}
         self._minute_window: deque[float] = deque()
         self._day_key: str = ""
         self._day_count: int = 0
+
+    def get_account_lock(self, account_id: str) -> threading.RLock:
+        with self._acct_locks_guard:
+            lk = self._acct_locks.get(account_id)
+            if lk is None:
+                lk = threading.RLock()
+                self._acct_locks[account_id] = lk
+            return lk
 
     def reset_rate_counters(self) -> None:
         with self._lock:
@@ -154,103 +164,159 @@ class RiskMiddleware:
             self._log_audit(order_id, req, res)
             return res
 
-        # Load current account & positions from SQLite
+        # Load current account, positions & staged PENDING_CONFIRM orders in a single non-nested session
+        res: RiskCheckResult | None = None
         with self.sqlite.session_scope() as session:
             acct = session.get(PaperAccount, req.account_id)
             if acct is None:
                 res = RiskCheckResult(False, "REJECT", "ACCOUNT_NOT_FOUND", f"账户不存在: {req.account_id}", {})
-                self._log_audit(order_id, req, res)
-                return res
-            positions = session.query(PaperPosition).filter(PaperPosition.account_id == req.account_id).all()
-            pos_map = {p.ts_code: p for p in positions}
-            total_equity = max(float(acct.total_equity), float(acct.cash), 1.0)
-            cur_dd = float(acct.current_drawdown)
-            fuse = str(acct.fuse_status)
-
-            # 3) SELL checks (always permitted even under drawdown fuse so exposure can be reduced,
-            #    but still enforces T+1 sellable shares when tracked in local positions)
-            if req.side == "SELL":
-                pos = pos_map.get(req.ts_code)
-                if pos is not None and pos.sellable_shares <= 0:
-                    res = RiskCheckResult(
-                        False, "REJECT", "T_PLUS_1_PRECHECK",
-                        f"{req.ts_code} T+1 冻结中（可卖 0 / 总持仓 {pos.total_shares}），禁止当日卖出",
-                        {"total_shares": pos.total_shares, "sellable_shares": pos.sellable_shares},
+            else:
+                positions = session.query(PaperPosition).filter(PaperPosition.account_id == req.account_id).all()
+                pos_map = {p.ts_code: p for p in positions}
+                pending_buys = (
+                    session.query(PaperOrder)
+                    .filter(
+                        PaperOrder.account_id == req.account_id,
+                        PaperOrder.status == "PENDING_CONFIRM",
+                        PaperOrder.side == "BUY",
                     )
-                    self._log_audit(order_id, req, res)
-                    return res
-                ok = RiskCheckResult(True, "PASS", "PRE_TRADE_OK", "卖出风控放行", {"side": "SELL"})
-                self._log_audit(order_id, req, ok)
-                return ok
-
-            # 4) Portfolio drawdown circuit breaker (blocks BUY)
-            if fuse == "HALTED" or cur_dd <= -cfg["drawdown_halt_pct"]:
-                res = RiskCheckResult(
-                    False, "REJECT", "DRAWDOWN_CIRCUIT_BREAKER",
-                    f"组合回撤触发熔断 ({cur_dd:.2%} <= -{cfg['drawdown_halt_pct']:.2%})，禁止新增买入",
-                    {"current_drawdown": cur_dd, "halt_threshold": -cfg["drawdown_halt_pct"], "fuse_status": fuse},
+                    .all()
                 )
-                self._log_audit(order_id, req, res)
-                return res
+                total_equity = max(float(acct.total_equity), float(acct.cash), 1.0)
+                cur_dd = float(acct.current_drawdown)
+                fuse = str(acct.fuse_status)
 
-            order_notional = req.qty * req.ref_price
+                # 3) SELL checks (always permitted even under drawdown fuse so exposure can be reduced,
+                #    but still enforces exact T+1 sellable shares when tracked in local positions)
+                if req.side == "SELL":
+                    pos = pos_map.get(req.ts_code)
+                    if pos is not None and (pos.sellable_shares <= 0 or req.qty > pos.sellable_shares):
+                        res = RiskCheckResult(
+                            False, "REJECT", "T_PLUS_1_PRECHECK",
+                            f"{req.ts_code} T+1 可卖股数不足（申报 {req.qty} > 可卖 {pos.sellable_shares} / 总持仓 {pos.total_shares}），禁止卖出",
+                            {"request_qty": req.qty, "total_shares": pos.total_shares, "sellable_shares": pos.sellable_shares},
+                        )
+                    else:
+                        res = RiskCheckResult(True, "PASS", "PRE_TRADE_OK", "卖出风控放行", {"side": "SELL"})
+                # 4) Portfolio drawdown circuit breaker (blocks BUY)
+                elif fuse == "HALTED" or cur_dd <= -cfg["drawdown_halt_pct"]:
+                    res = RiskCheckResult(
+                        False, "REJECT", "DRAWDOWN_CIRCUIT_BREAKER",
+                        f"组合回撤触发熔断 ({cur_dd:.2%} <= -{cfg['drawdown_halt_pct']:.2%})，禁止新增买入",
+                        {"current_drawdown": cur_dd, "halt_threshold": -cfg["drawdown_halt_pct"], "fuse_status": fuse},
+                    )
+                else:
+                    order_notional = req.qty * req.ref_price
+                    in_warn = (fuse == "WARNING") or (cur_dd <= -cfg["drawdown_warn_pct"])
 
-            # 5) Single-stock weight cap (scaled to 70% under WARNING state, matching DrawdownFuseConfig)
-            eff_single_cap = cfg["max_single_weight"] * (DEFAULT_WARN_EXPOSURE_MULT if fuse == "WARNING" else 1.0)
-            existing_mv = float(pos_map[req.ts_code].market_value) if req.ts_code in pos_map else 0.0
-            proj_single_w = (existing_mv + order_notional) / total_equity
-            if proj_single_w > eff_single_cap + 1e-4:
-                res = RiskCheckResult(
-                    False, "REJECT", "SINGLE_STOCK_CAP",
-                    f"{req.ts_code} 买入后单票仓位 {proj_single_w:.2%} 超出上限 {eff_single_cap:.2%}",
-                    {"projected_weight": round(proj_single_w, 4), "limit": eff_single_cap, "fuse_status": fuse},
-                )
-                self._log_audit(order_id, req, res)
-                return res
+                    # 5) Single-stock weight cap (includes staged PENDING_CONFIRM BUYs; scaled 0.70x under WARNING)
+                    eff_single_cap = cfg["max_single_weight"] * (DEFAULT_WARN_EXPOSURE_MULT if in_warn else 1.0)
+                    existing_mv = float(pos_map[req.ts_code].market_value) if req.ts_code in pos_map else 0.0
+                    staged_single_mv = sum(
+                        float(o.request_qty) * float(o.limit_price)
+                        for o in pending_buys
+                        if o.ts_code == req.ts_code
+                    )
+                    proj_single_w = (existing_mv + staged_single_mv + order_notional) / total_equity
+                    if proj_single_w > eff_single_cap + 1e-4:
+                        res = RiskCheckResult(
+                            False, "REJECT", "SINGLE_STOCK_CAP",
+                            f"{req.ts_code} 买入后单票仓位 {proj_single_w:.2%} 超出上限 {eff_single_cap:.2%}",
+                            {"projected_weight": round(proj_single_w, 4), "limit": eff_single_cap, "fuse_status": fuse},
+                        )
+                    else:
+                        # 6) Shenwan L1 industry concentration cap (includes staged PENDING_CONFIRM BUYs)
+                        ind_name = req.sw_l1_name or "未分类"
+                        existing_ind_mv = sum(
+                            float(p.market_value) for p in positions if (p.sw_l1_name or "未分类") == ind_name
+                        )
+                        staged_ind_mv = sum(
+                            float(o.request_qty) * float(o.limit_price)
+                            for o in pending_buys
+                            if (o.sw_l1_name or "未分类") == ind_name
+                        )
+                        proj_ind_w = (existing_ind_mv + staged_ind_mv + order_notional) / total_equity
+                        if proj_ind_w > cfg["max_industry_weight"] + 1e-4:
+                            res = RiskCheckResult(
+                                False, "REJECT", "INDUSTRY_CONCENTRATION_CAP",
+                                f"行业[{ind_name}]买入后集中度 {proj_ind_w:.2%} 超出上限 {cfg['max_industry_weight']:.2%}",
+                                {"industry": ind_name, "projected_weight": round(proj_ind_w, 4), "limit": cfg["max_industry_weight"]},
+                            )
+                        else:
+                            res = RiskCheckResult(
+                                True, "PASS", "PRE_TRADE_OK", "前置风控全部通过",
+                                {
+                                    "projected_single_weight": round(proj_single_w, 4),
+                                    "projected_industry_weight": round(proj_ind_w, 4),
+                                    "current_drawdown": round(cur_dd, 4),
+                                },
+                            )
 
-            # 6) Shenwan L1 industry concentration cap
-            ind_name = req.sw_l1_name or "未分类"
-            existing_ind_mv = sum(
-                float(p.market_value) for p in positions if (p.sw_l1_name or "未分类") == ind_name
-            )
-            proj_ind_w = (existing_ind_mv + order_notional) / total_equity
-            if proj_ind_w > cfg["max_industry_weight"] + 1e-4:
-                res = RiskCheckResult(
-                    False, "REJECT", "INDUSTRY_CONCENTRATION_CAP",
-                    f"行业[{ind_name}]买入后集中度 {proj_ind_w:.2%} 超出上限 {cfg['max_industry_weight']:.2%}",
-                    {"industry": ind_name, "projected_weight": round(proj_ind_w, 4), "limit": cfg["max_industry_weight"]},
-                )
-                self._log_audit(order_id, req, res)
-                return res
-
-        ok = RiskCheckResult(
-            True, "PASS", "PRE_TRADE_OK", "前置风控全部通过",
-            {
-                "projected_single_weight": round(proj_single_w, 4),
-                "projected_industry_weight": round(proj_ind_w, 4),
-                "current_drawdown": round(cur_dd, 4),
-            },
-        )
-        self._log_audit(order_id, req, ok)
-        return ok
+        assert res is not None
+        self._log_audit(order_id, req, res)
+        return res
 
     def execute(self, adapter: BaseBrokerAdapter, req: OrderRequest) -> OrderReceipt:
-        """Validate through RiskMiddleware, then delegate to the active BrokerAdapter."""
-        pre_id = f"ord_{uuid.uuid4().hex[:12]}"
-        check = self.validate(req, order_id=pre_id)
-        if not check.passed:
-            logger.warning("RiskMiddleware REJECTED %s %s qty=%d: %s", req.side, req.ts_code, req.qty, check.reason)
-            return OrderReceipt(
-                order_id=pre_id,
-                ts_code=req.ts_code,
-                side=req.side,
-                broker_mode=adapter.mode,
-                status="REJECTED_RISK",
-                requested_qty=req.qty,
-                reject_reason=f"[{check.rule_name}] {check.reason}",
-                extra={"risk_detail": check.detail},
+        """Atomically validate through RiskMiddleware & submit under a per-account lock (no TOCTOU race)."""
+        acct_lock = self.get_account_lock(req.account_id)
+        with acct_lock:
+            pre_id = f"ord_{uuid.uuid4().hex[:12]}"
+            check = self.validate(req, order_id=pre_id)
+            if not check.passed:
+                logger.warning("RiskMiddleware REJECTED %s %s qty=%d: %s", req.side, req.ts_code, req.qty, check.reason)
+                return OrderReceipt(
+                    order_id=pre_id,
+                    ts_code=req.ts_code,
+                    side=req.side,
+                    broker_mode=adapter.mode,
+                    status="REJECTED_RISK",
+                    requested_qty=req.qty,
+                    reject_reason=f"[{check.rule_name}] {check.reason}",
+                    extra={"risk_detail": check.detail},
+                )
+            return adapter.submit_order(req)
+
+    def validate_and_cancel(self, adapter: BaseBrokerAdapter, order_id: str) -> dict:
+        """Apply rate limiting, per-account locking & audit logging before cancelling an order."""
+        acct_id = "default_paper"
+        ts_code = ""
+        name = ""
+        sw_l1 = ""
+        side = "SELL"
+        with self.sqlite.session_scope() as session:
+            row = session.get(PaperOrder, order_id)
+            if row is not None:
+                acct_id = str(row.account_id or "default_paper")
+                ts_code = str(row.ts_code or "")
+                name = str(row.name or "")
+                sw_l1 = str(row.sw_l1_name or "")
+                side = str(row.side or "SELL")
+
+        audit_req = OrderRequest(
+            account_id=acct_id,
+            ts_code=ts_code,
+            name=name,
+            sw_l1_name=sw_l1,
+            side=side,  # type: ignore[arg-type]
+            qty=0,
+            ref_price=0.0,
+        )
+        with self.get_account_lock(acct_id):
+            cfg = self.get_config()
+            rate_err = self._check_rate_limit(cfg["max_orders_per_min"], cfg["max_orders_per_day"])
+            if rate_err is not None:
+                self._log_audit(order_id, audit_req, rate_err)
+                return {"ok": False, "order_id": order_id, "reason": f"[{rate_err.rule_name}] {rate_err.reason}"}
+            res = adapter.cancel_order(order_id)
+            audit = RiskCheckResult(
+                bool(res.get("ok")),
+                "PASS" if res.get("ok") else "REJECT",
+                "ORDER_CANCEL",
+                "撤单完成" if res.get("ok") else str(res.get("reason", "撤单失败")),
+                {"mode": adapter.mode},
             )
-        return adapter.submit_order(req)
+            self._log_audit(order_id, audit_req, audit)
+            return res
 
     def get_audit_logs(self, limit: int = 100) -> list[dict]:
         with self.sqlite.session_scope() as session:

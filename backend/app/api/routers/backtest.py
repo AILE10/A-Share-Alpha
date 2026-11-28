@@ -12,9 +12,12 @@ import threading
 import time
 import uuid
 from datetime import date
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException
+import pandas as pd
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import load_only
 
 from app.api.ws_manager import ws_manager
 from app.backtest.engine import BacktestConfig
@@ -23,11 +26,22 @@ from app.core.constants import (
     DEFAULT_BULL_MOM_H120_WEIGHT,
     DEFAULT_BULL_MOM_RET20_WEIGHT,
     DEFAULT_DRAWDOWN_WARN_PCT,
+    DEFAULT_EQUITY_BUDGET_SCALE,
+    DEFAULT_HOLDING_MODE,
+    DEFAULT_INV_VOL_BETA,
+    DEFAULT_MAX_VOL_PCT,
+    DEFAULT_MIN_MCAP_YI,
+    DEFAULT_MODEL_MODE,
+    DEFAULT_N_TRANCHES,
     DEFAULT_NON_BULL_BP250_WEIGHT,
     DEFAULT_NON_BULL_DL250_WEIGHT,
+    DEFAULT_REGIME_PROFILE,
+    DEFAULT_SCORE_ALPHA,
     DEFAULT_TARGET_HOLDINGS,
+    DEFAULT_TRANCHE_STEP_DAYS,
     DEFAULT_WARN_EXPOSURE_MULT,
     DEFAULT_WEIGHT_METHOD,
+    get_factor_meta,
 )
 from app.db.duckdb_client import get_duckdb
 from app.db.models import BacktestRun
@@ -39,6 +53,7 @@ from app.strategy.alpha_strategy import (
     clear_research_cache,
     get_research_cache_status,
 )
+from app.strategy.regime import RegimeConfig
 
 router = APIRouter(prefix="/backtest", tags=["Backtest & Optimization"])
 
@@ -47,14 +62,23 @@ _JOBS: dict[str, dict] = {}
 
 
 class BacktestRunRequest(BaseModel):
-    name: str = "A-Share Alpha 全市场回测"
+    name: str = "Champion V5-P10 进取满攻全市场回测"
     start_date: date | None = None
     end_date: date | None = None
-    model_mode: str = Field(default="regression", pattern="^(lambdarank|regression)$")
-    label_horizon: int = Field(default=10, ge=5, le=20)
+    model_mode: str = Field(default=DEFAULT_MODEL_MODE, pattern="^(v5_hetero|lambdarank|regression)$")
+    label_horizon: int = Field(default=10, ge=5, le=40)
     ensemble_seeds_count: int = Field(default=6, ge=1, le=12)
-    weight_method: str = Field(default=DEFAULT_WEIGHT_METHOD, pattern="^(risk_parity|equal_weight)$")
-    holding_mode: str = Field(default="dynamic", pattern="^(dynamic|fixed)$")
+    weight_method: str = Field(default=DEFAULT_WEIGHT_METHOD, pattern="^(score_inv_vol|risk_parity|equal_weight)$")
+    holding_mode: str = Field(default=DEFAULT_HOLDING_MODE, pattern="^(tranche|dynamic|fixed)$")
+    regime_profile: str = Field(default=DEFAULT_REGIME_PROFILE, pattern="^(v5_floor30|v3_legacy)$")
+    n_tranches: int = Field(default=DEFAULT_N_TRANCHES, ge=1, le=10)
+    tranche_step_days: int = Field(default=DEFAULT_TRANCHE_STEP_DAYS, ge=1, le=20)
+    score_alpha: float = Field(default=DEFAULT_SCORE_ALPHA, ge=0.0, le=2.0)
+    inv_vol_beta: float = Field(default=DEFAULT_INV_VOL_BETA, ge=0.0, le=2.0)
+    max_vol_pct: float = Field(default=DEFAULT_MAX_VOL_PCT, ge=0.30, le=1.0)
+    min_mcap_yi: float = Field(default=DEFAULT_MIN_MCAP_YI, ge=0.0, le=500.0)
+    equity_budget_scale: float = Field(default=DEFAULT_EQUITY_BUDGET_SCALE, ge=0.20, le=1.0)
+    enable_rescue_l3: bool = True
     rebalance_days: int = Field(default=10, ge=1, le=20)
     min_hold_days: int = Field(default=10, ge=1, le=30)
     deep_exit_rank: int = Field(default=150, ge=40, le=500)
@@ -63,7 +87,7 @@ class BacktestRunRequest(BaseModel):
     profit_ride_pct: float = Field(default=0.10, ge=0.03, le=0.50)
     profit_protect_pct: float = Field(default=0.15, ge=0.05, le=0.50)
     stop_cooldown_days: int = Field(default=5, ge=0, le=15)
-    target_holdings: int = Field(default=DEFAULT_TARGET_HOLDINGS, ge=5, le=20)
+    target_holdings: int = Field(default=DEFAULT_TARGET_HOLDINGS, ge=5, le=25)
     buffer_rank: int = Field(default=DEFAULT_BUFFER_RANK, ge=10, le=80)
     max_single_weight: float = Field(default=0.12, ge=0.05, le=0.25)
     max_industry_weight: float = Field(default=0.25, ge=0.10, le=0.50)
@@ -84,16 +108,51 @@ class BacktestRunRequest(BaseModel):
     use_cache: bool = True
 
 
+AllowedOptParam = Literal[
+    "tranche_step_days",
+    "n_tranches",
+    "target_holdings",
+    "buffer_rank",
+    "rebalance_days",
+    "min_hold_days",
+    "max_vol_pct",
+    "score_alpha",
+    "inv_vol_beta",
+    "slippage_bps",
+    "equity_budget_scale",
+]
+
+
 class WalkForwardOptRequest(BaseModel):
     start_date: date | None = None
     end_date: date | None = None
-    model_mode: str = "regression"
-    weight_method: str = "risk_parity"
-    x_param: str = "rebalance_days"
-    x_values: list[int | float] = [3, 5, 10]
-    y_param: str = "target_holdings"
-    y_values: list[int | float] = [8, 10, 12]
-    metric: str = "sharpe_ratio"
+    model_mode: Literal["v5_hetero", "regression", "lambdarank"] = "v5_hetero"
+    weight_method: Literal["score_inv_vol", "risk_parity", "equal_weight"] = "score_inv_vol"
+    holding_mode: Literal["tranche", "dynamic", "fixed"] = "tranche"
+    regime_profile: Literal["v5_floor30", "v3_legacy"] = "v5_floor30"
+    x_param: AllowedOptParam = "tranche_step_days"
+    x_values: list[int | float] = [4, 5, 7]
+    y_param: AllowedOptParam = "target_holdings"
+    y_values: list[int | float] = [10, 15, 20]
+    metric: Literal["sharpe_ratio", "calmar_ratio", "annualized_return", "excess_annualized_csi1000"] = "sharpe_ratio"
+
+
+def _enrich_feature_importance(fi: dict | None) -> dict:
+    """Attach Chinese factor labels & dimensions to feature_importance entries."""
+    if not isinstance(fi, dict):
+        return {}
+    out = {}
+    for k, v in fi.items():
+        meta = get_factor_meta(str(k))
+        if isinstance(v, dict):
+            out[k] = {
+                **v,
+                "label": v.get("label") or meta.get("label", str(k)),
+                "dimension": v.get("dimension") or meta.get("dimension", ""),
+            }
+        else:
+            out[k] = v
+    return out
 
 
 def _sample_codes() -> list[str] | None:
@@ -101,18 +160,27 @@ def _sample_codes() -> list[str] | None:
     return None
 
 
-def _build_configs(req: BacktestRunRequest) -> tuple[LGBMConfig, BacktestConfig]:
+def _build_configs(req: BacktestRunRequest) -> tuple[LGBMConfig, BacktestConfig, RegimeConfig]:
     seed_pool = (42, 1024, 2026, 7, 99, 777, 11, 22, 33, 44, 55, 66)
     seeds = seed_pool[: max(1, int(req.ensemble_seeds_count))]
-    embargo = max(5, int(req.label_horizon))
+    embargo = max(10 if req.model_mode == "v5_hetero" else 5, int(req.label_horizon))
     lgbm_cfg = LGBMConfig(
         mode=req.model_mode,  # type: ignore[arg-type]
         label_horizon=req.label_horizon,
         embargo_days=embargo,
         ensemble_seeds=seeds,
+        n_estimators=100 if req.model_mode == "v5_hetero" else 120,
     )
     bt_cfg = BacktestConfig(
         holding_mode=req.holding_mode,  # type: ignore[arg-type]
+        n_tranches=req.n_tranches,
+        tranche_step_days=req.tranche_step_days,
+        score_alpha=req.score_alpha,
+        inv_vol_beta=req.inv_vol_beta,
+        max_vol_pct=req.max_vol_pct,
+        min_mcap_yi=req.min_mcap_yi,
+        equity_budget_scale=req.equity_budget_scale,
+        enable_rescue_l3=req.enable_rescue_l3,
         rebalance_days=req.rebalance_days,
         min_hold_days=req.min_hold_days,
         deep_exit_rank=req.deep_exit_rank,
@@ -139,7 +207,11 @@ def _build_configs(req: BacktestRunRequest) -> tuple[LGBMConfig, BacktestConfig]
         warn_exposure_mult=req.warn_exposure_mult,
         cash_yield_rate=req.cash_yield_rate,
     )
-    return lgbm_cfg, bt_cfg
+    reg_cfg = RegimeConfig(
+        regime_profile=req.regime_profile,  # type: ignore[arg-type]
+        dual_rescue_min_mcap_quantile=0.70 if req.regime_profile == "v3_legacy" else 0.75,
+    )
+    return lgbm_cfg, bt_cfg, reg_cfg
 
 
 def _execute_and_persist(
@@ -152,7 +224,7 @@ def _execute_and_persist(
     db = get_duckdb()
     sqlite = get_sqlite_db()
     svc = AlphaStrategyService(db)
-    lgbm_cfg, bt_cfg = _build_configs(req)
+    lgbm_cfg, bt_cfg, reg_cfg = _build_configs(req)
 
     bundle = svc.run_full_pipeline(
         codes=_sample_codes(),
@@ -160,6 +232,7 @@ def _execute_and_persist(
         end=req.end_date,
         lgbm_config=lgbm_cfg,
         bt_config=bt_cfg,
+        regime_config=reg_cfg,
         include_ew_compare=req.include_ew_compare,
         include_heatmap=req.include_heatmap,
         use_cache=req.use_cache,
@@ -180,7 +253,7 @@ def _execute_and_persist(
         ric_win = ric_s.loc[(ric_s.index >= sim_s_str) & (ric_s.index <= sim_e_str)]
     else:
         ic_win, ric_win = ic_s, ric_s
-    step = max(1, int(lgbm_cfg.label_horizon))
+    step = max(1, int(bundle.ml_result.label_horizon or lgbm_cfg.label_horizon))
     if len(ric_win):
         nov_ric = ric_win.iloc[::step]
         oos_ic_val = float(ic_win.iloc[::step].mean()) if len(ic_win) else float(bundle.ml_result.oos_ic_mean)
@@ -199,7 +272,7 @@ def _execute_and_persist(
         "oos_icir": oos_icir_val,
         "full_oos_rank_ic": float(bundle.ml_result.oos_rank_ic_mean),
         "folds": bundle.ml_result.folds,
-        "feature_importance": bundle.ml_result.feature_importance,
+        "feature_importance": _enrich_feature_importance(bundle.ml_result.feature_importance),
         "comparison": bundle.equal_weight_comparison,
         "rejected_orders_count": len(bundle.backtest.rejected_orders),
         "cache_info": bundle.cache_info,
@@ -247,31 +320,9 @@ def run_backtest(req: BacktestRunRequest) -> dict:
 
 @router.post("/run-async")
 def run_backtest_async(req: BacktestRunRequest) -> dict:
-    """Launch a zero-timeout background backtest with real-time WebSocket & polling progress."""
-    with _JOBS_LOCK:
-        running = [j for j in _JOBS.values() if j["status"] == "RUNNING"]
-        if running:
-            raise HTTPException(
-                status_code=409,
-                detail=f"已有回测任务正在运行 ({running[0]['run_id']} · {running[0]['stage']})，请等待其完成",
-            )
-
+    """Launch a zero-timeout background backtest with atomic dedup lock & bounded job registry."""
     run_id = f"bt_{uuid.uuid4().hex[:10]}"
     started_mono = time.monotonic()
-
-    sqlite = get_sqlite_db()
-    with sqlite.session_scope() as session:
-        session.add(
-            BacktestRun(
-                id=run_id,
-                name=req.name,
-                status="RUNNING",
-                start_date=str(req.start_date or ""),
-                end_date=str(req.end_date or ""),
-                config_json=json.dumps(to_jsonable(req.model_dump()), ensure_ascii=False),
-            )
-        )
-
     job_init = {
         "job_id": run_id,
         "run_id": run_id,
@@ -283,8 +334,38 @@ def run_backtest_async(req: BacktestRunRequest) -> dict:
         "cache_info": {},
         "error": "",
     }
+    # Atomic check-and-register under _JOBS_LOCK prevents double-click race launching 2 simultaneous backtests
     with _JOBS_LOCK:
+        running = [j for j in _JOBS.values() if j["status"] == "RUNNING"]
+        if running:
+            raise HTTPException(
+                status_code=409,
+                detail=f"已有回测任务正在运行 ({running[0]['run_id']} · {running[0]['stage']})，请等待其完成",
+            )
         _JOBS[run_id] = job_init
+        # Bound in-memory job history to prevent unbounded growth
+        if len(_JOBS) > 30:
+            finished_ids = [k for k, v in _JOBS.items() if v["status"] != "RUNNING"]
+            for stale_id in finished_ids[:-25]:
+                _JOBS.pop(stale_id, None)
+
+    sqlite = get_sqlite_db()
+    try:
+        with sqlite.session_scope() as session:
+            session.add(
+                BacktestRun(
+                    id=run_id,
+                    name=req.name,
+                    status="RUNNING",
+                    start_date=str(req.start_date or ""),
+                    end_date=str(req.end_date or ""),
+                    config_json=json.dumps(to_jsonable(req.model_dump()), ensure_ascii=False),
+                )
+            )
+    except Exception:
+        with _JOBS_LOCK:
+            _JOBS.pop(run_id, None)
+        raise
 
     def _emit(stage: str, pct: float) -> None:
         elapsed = round(time.monotonic() - started_mono, 1)
@@ -408,10 +489,29 @@ def backtest_cache_clear() -> dict:
 
 
 @router.get("/runs")
-def list_backtest_runs(limit: int = 30) -> list[dict]:
+def list_backtest_runs(limit: Annotated[int, Query(ge=1, le=200)] = 30) -> list[dict]:
     sqlite = get_sqlite_db()
     with sqlite.session_scope() as session:
-        rows = session.query(BacktestRun).order_by(BacktestRun.created_at.desc()).limit(limit).all()
+        # Column projection skips multi-MB equity_curve_json / trades_json / drawdown_curve_json blobs!
+        rows = (
+            session.query(BacktestRun)
+            .options(
+                load_only(
+                    BacktestRun.id,
+                    BacktestRun.name,
+                    BacktestRun.created_at,
+                    BacktestRun.status,
+                    BacktestRun.start_date,
+                    BacktestRun.end_date,
+                    BacktestRun.config_json,
+                    BacktestRun.metrics_json,
+                    BacktestRun.error_message,
+                )
+            )
+            .order_by(BacktestRun.created_at.desc())
+            .limit(limit)
+            .all()
+        )
         out = []
         for r in rows:
             m = json.loads(r.metrics_json or "{}")
@@ -424,15 +524,25 @@ def list_backtest_runs(limit: int = 30) -> list[dict]:
                 "status": r.status,
                 "start_date": r.start_date,
                 "end_date": r.end_date,
-                "model_mode": cfg.get("model_mode", "lambdarank"),
-                "weight_method": cfg.get("weight_method", "risk_parity"),
-                "holding_mode": cfg.get("holding_mode", m.get("holding_mode", "fixed")),
+                "model_mode": cfg.get("model_mode", DEFAULT_MODEL_MODE),
+                "weight_method": cfg.get("weight_method", m.get("weight_method", DEFAULT_WEIGHT_METHOD)),
+                "holding_mode": cfg.get("holding_mode", m.get("holding_mode", DEFAULT_HOLDING_MODE)),
+                "regime_profile": cfg.get("regime_profile", DEFAULT_REGIME_PROFILE),
+                "enable_rescue_l3": cfg.get("enable_rescue_l3", True),
+                "n_tranches": cfg.get("n_tranches", m.get("n_tranches", DEFAULT_N_TRANCHES)),
+                "tranche_step_days": cfg.get("tranche_step_days", m.get("tranche_step_days", DEFAULT_TRANCHE_STEP_DAYS)),
+                "score_alpha": cfg.get("score_alpha", m.get("score_alpha", DEFAULT_SCORE_ALPHA)),
+                "inv_vol_beta": cfg.get("inv_vol_beta", m.get("inv_vol_beta", DEFAULT_INV_VOL_BETA)),
+                "max_vol_pct": cfg.get("max_vol_pct", m.get("max_vol_pct", DEFAULT_MAX_VOL_PCT)),
+                "min_mcap_yi": cfg.get("min_mcap_yi", m.get("min_mcap_yi", DEFAULT_MIN_MCAP_YI)),
+                "equity_budget_scale": cfg.get("equity_budget_scale", m.get("equity_budget_scale", DEFAULT_EQUITY_BUDGET_SCALE)),
+                "cash_yield_rate": cfg.get("cash_yield_rate", m.get("cash_yield_rate", 0.0)),
                 "rebalance_days": cfg.get("rebalance_days", 5),
                 "min_hold_days": cfg.get("min_hold_days", 10),
                 "stop_cooldown_days": cfg.get("stop_cooldown_days", 5),
                 "avg_hold_days": m.get("avg_hold_days"),
-                "target_holdings": cfg.get("target_holdings", 10),
-                "buffer_rank": cfg.get("buffer_rank", 25),
+                "target_holdings": cfg.get("target_holdings", DEFAULT_TARGET_HOLDINGS),
+                "buffer_rank": cfg.get("buffer_rank", DEFAULT_BUFFER_RANK),
                 "slippage_bps": cfg.get("slippage_bps", 10),
                 "hard_stop_pct": cfg.get("hard_stop_pct", 0.08),
                 "atr_stop_mult": cfg.get("atr_stop_mult", 2.5),
@@ -457,12 +567,20 @@ def list_backtest_runs(limit: int = 30) -> list[dict]:
 
 
 @router.get("/runs/{run_id}")
-def get_backtest_run(run_id: str) -> dict:
+def get_backtest_run(
+    run_id: str,
+    trades_limit: Annotated[int, Query(ge=0, le=10000)] = 50,
+) -> dict:
     sqlite = get_sqlite_db()
     with sqlite.session_scope() as session:
         r = session.get(BacktestRun, run_id)
         if r is None:
             raise HTTPException(status_code=404, detail=f"Backtest run not found: {run_id}")
+        metrics = json.loads(r.metrics_json or "{}")
+        if "feature_importance" in metrics:
+            metrics["feature_importance"] = _enrich_feature_importance(metrics.get("feature_importance"))
+        all_trades = json.loads(r.trades_json or "[]")
+        trades_out = all_trades[-trades_limit:] if (trades_limit > 0 and len(all_trades) > trades_limit) else all_trades
         return to_jsonable({
             "id": r.id,
             "name": r.name,
@@ -471,12 +589,36 @@ def get_backtest_run(run_id: str) -> dict:
             "start_date": r.start_date,
             "end_date": r.end_date,
             "config": json.loads(r.config_json or "{}"),
-            "metrics": json.loads(r.metrics_json or "{}"),
+            "metrics": metrics,
             "equity_curve": json.loads(r.equity_curve_json or "[]"),
             "drawdown_curve": json.loads(r.drawdown_curve_json or "[]"),
-            "trades": json.loads(r.trades_json or "[]"),
+            "trades": trades_out,
+            "total_trades_count": len(all_trades),
             "wf_heatmap": json.loads(r.wf_heatmap_json or "{}"),
             "error_message": r.error_message or "",
+        })
+
+
+@router.get("/runs/{run_id}/trades")
+def get_backtest_run_trades(
+    run_id: str,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+) -> dict:
+    """Paginated reverse-chronological trade ledger for a persisted BacktestRun."""
+    sqlite = get_sqlite_db()
+    with sqlite.session_scope() as session:
+        r = session.query(BacktestRun).options(load_only(BacktestRun.id, BacktestRun.trades_json)).filter(BacktestRun.id == run_id).first()
+        if r is None:
+            raise HTTPException(status_code=404, detail=f"Backtest run not found: {run_id}")
+        all_trades = json.loads(r.trades_json or "[]")
+        rev = all_trades[::-1]
+        return to_jsonable({
+            "id": r.id,
+            "total": len(all_trades),
+            "offset": offset,
+            "limit": limit,
+            "items": rev[offset : offset + limit],
         })
 
 
@@ -497,29 +639,48 @@ def walk_forward_opt(req: WalkForwardOptRequest) -> dict:
 
     db = get_duckdb()
     svc = AlphaStrategyService(db)
+    # Reuse _build_configs so V5 ML cache key matches identically (no cold retrain!)
+    bt_req = BacktestRunRequest(
+        start_date=req.start_date,
+        end_date=req.end_date,
+        model_mode=req.model_mode,
+        weight_method=req.weight_method,
+        holding_mode=req.holding_mode,
+        regime_profile=req.regime_profile,
+        include_ew_compare=False,
+        include_heatmap=False,
+    )
+    lgbm_cfg, bt_cfg, reg_cfg = _build_configs(bt_req)
     bundle = svc.run_full_pipeline(
         codes=_sample_codes(),
         start=req.start_date,
         end=req.end_date,
-        lgbm_config=LGBMConfig(mode=req.model_mode),  # type: ignore[arg-type]
-        bt_config=BacktestConfig(weight_method=req.weight_method),  # type: ignore[arg-type]
+        lgbm_config=lgbm_cfg,
+        bt_config=bt_cfg,
+        regime_config=reg_cfg,
         include_ew_compare=False,
         include_heatmap=False,
         use_cache=True,
     )
+    rsz = bundle.v5_extras[0] if bundle.v5_extras is not None else None
+    v20a = bundle.v5_extras[1] if bundle.v5_extras is not None else None
+    v20p = bundle.v5_extras[2] if bundle.v5_extras is not None else None
     hm = run_walk_forward_heatmap(
         panel=bundle.factor_run.panel,
         oos_scores=bundle.ml_result.oos_scores,
         eligible=bundle.factor_run.universe.eligible,
         technical=bundle.technical,
         regime_df=bundle.regime_df,
-        base_config=BacktestConfig(weight_method=req.weight_method),  # type: ignore[arg-type]
+        base_config=bt_cfg,
         x_param=req.x_param,
         x_values=req.x_values,
         y_param=req.y_param,
         y_values=req.y_values,
         metric=req.metric,
-        start_date=req.start_date,
-        end_date=req.end_date,
+        start_date=pd.Timestamp(req.start_date) if req.start_date else None,
+        end_date=pd.Timestamp(req.end_date) if req.end_date else None,
+        raw_style_z=rsz,
+        vol20_ann=v20a,
+        vol20_pct=v20p,
     )
     return to_jsonable(hm)

@@ -11,20 +11,28 @@ import pandas as pd
 from scipy.optimize import minimize
 from sklearn.covariance import LedoitWolf
 
-from app.core.constants import DEFAULT_BUFFER_RANK, DEFAULT_TARGET_HOLDINGS, DEFAULT_WEIGHT_METHOD
+from app.core.constants import (
+    DEFAULT_BUFFER_RANK,
+    DEFAULT_INV_VOL_BETA,
+    DEFAULT_SCORE_ALPHA,
+    DEFAULT_TARGET_HOLDINGS,
+    DEFAULT_WEIGHT_METHOD,
+)
 
-WeightMethod = Literal["risk_parity", "equal_weight"]
+WeightMethod = Literal["score_inv_vol", "risk_parity", "equal_weight"]
 
 
 @dataclass
 class PortfolioConfig:
     top_candidates: int = 30
-    target_holdings: int = DEFAULT_TARGET_HOLDINGS       # Champion V2：15 只分散持股
-    buffer_rank: int = DEFAULT_BUFFER_RANK               # Champion V2：前 45 名缓冲带
+    target_holdings: int = DEFAULT_TARGET_HOLDINGS       # Champion V5-P10：每批 15 只分散持股
+    buffer_rank: int = DEFAULT_BUFFER_RANK               # Champion V5-P10：前 35 名缓冲带
     max_single_weight: float = 0.12      # 单票上限 12%
     max_industry_weight: float = 0.25    # 单申万一级行业上限 25%
     weight_method: WeightMethod = DEFAULT_WEIGHT_METHOD  # type: ignore[assignment]
     cov_window: int = 60
+    score_alpha: float = DEFAULT_SCORE_ALPHA
+    inv_vol_beta: float = DEFAULT_INV_VOL_BETA
 
 
 def select_portfolio_names(
@@ -162,13 +170,37 @@ def solve_portfolio_weights(
     industries: pd.Series,
     target_exposure: float,
     config: PortfolioConfig,
+    scores_map: dict[str, float] | None = None,
+    vol20_map: dict[str, float] | None = None,
 ) -> dict[str, float]:
-    """Compute Risk Parity or Equal Weight allocations strictly satisfying 12% / 25% / exposure caps."""
+    """Compute Score x InvVol, Risk Parity, or Equal Weight allocations strictly satisfying 12% / 25% / exposure caps."""
     n = len(selected)
     if n == 0 or target_exposure <= 1e-6:
         return {}
 
     ind_list = [str(industries.get(c, "未分类")) for c in selected]
+
+    if config.weight_method == "score_inv_vol":
+        z_arr = np.array([float(scores_map.get(c, 0.0)) if scores_map else 0.0 for c in selected], dtype=float)
+        z_arr = np.clip(z_arr, -2.5, 3.5)
+        z_rel = z_arr - float(np.mean(z_arr))
+        if vol20_map is not None:
+            v_arr = np.array(
+                [
+                    float(vol20_map[c]) if (c in vol20_map and np.isfinite(vol20_map[c]) and vol20_map[c] > 0.05) else 0.35
+                    for c in selected
+                ],
+                dtype=float,
+            )
+        elif not returns_window.empty:
+            cols_ok = [c for c in selected if c in returns_window.columns]
+            vol_s = (returns_window[cols_ok].tail(20).std() * np.sqrt(252.0)).clip(0.08, 1.50) if cols_ok else pd.Series(dtype=float)
+            v_arr = np.array([float(vol_s.get(c, 0.35)) if pd.notna(vol_s.get(c, np.nan)) else 0.35 for c in selected], dtype=float)
+        else:
+            v_arr = np.full(n, 0.35, dtype=float)
+        raw = np.exp(float(config.score_alpha) * z_rel) / np.power(np.maximum(v_arr, 0.05), float(config.inv_vol_beta))
+        w = _project_constraints(raw, ind_list, target_exposure, config.max_single_weight, config.max_industry_weight)
+        return {code: round(float(wt), 6) for code, wt in zip(selected, w) if wt > 1e-5}
 
     if config.weight_method == "equal_weight" or n == 1:
         raw = np.ones(n, dtype=float) / n

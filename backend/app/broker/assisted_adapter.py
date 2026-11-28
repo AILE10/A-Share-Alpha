@@ -10,7 +10,8 @@ from app.broker.base import BaseBrokerAdapter, OrderReceipt, OrderRequest
 from app.broker.paper_adapter import PaperBrokerAdapter
 from app.broker.webhook import format_trade_ticket_markdown, send_dingtalk_markdown, send_wecom_markdown
 from app.core.calendar import today_cn
-from app.db.models import BrokerConfig, PaperAccount, PaperOrder, PaperPosition
+from app.core.constants import LOT_SIZE
+from app.db.models import BrokerConfig, PaperAccount, PaperOrder, PaperPosition, RiskConfig
 from app.db.sqlite_client import SQLiteDatabase, get_sqlite_db
 
 
@@ -128,6 +129,26 @@ class AssistedSignalAdapter(BaseBrokerAdapter):
             slip = round(abs(avg_fill_price - order.limit_price) * filled_qty, 2) if order.limit_price > 0 else 0.0
             total_fees = comm + stamp + xfer
 
+            pos = (
+                session.query(PaperPosition)
+                .filter(PaperPosition.account_id == order.account_id, PaperPosition.ts_code == order.ts_code)
+                .first()
+            )
+            if order.side == "BUY":
+                if filled_qty < LOT_SIZE or filled_qty % LOT_SIZE != 0:
+                    raise ValueError(f"A股买入成交数量必须为100股整数倍，当前回写 {filled_qty} 股")
+                if float(acct.cash) + 1e-6 < gross + total_fees:
+                    raise ValueError(
+                        f"账户可用现金不足（需 ¥{gross + total_fees:,.2f}，可用 ¥{float(acct.cash):,.2f}）"
+                    )
+            else:
+                if pos is None or pos.total_shares <= 0:
+                    raise ValueError(f"账户未持有 {order.ts_code}，无法回写卖出成交")
+                if filled_qty > pos.sellable_shares:
+                    raise ValueError(
+                        f"{order.ts_code} 卖出回写数量 {filled_qty} 超过 T+1 可卖股数 {pos.sellable_shares}"
+                    )
+
             order.filled_qty = filled_qty
             order.avg_fill_price = avg_fill_price
             order.commission = comm
@@ -136,11 +157,9 @@ class AssistedSignalAdapter(BaseBrokerAdapter):
             order.slippage_cost = slip
             order.status = "FILLED"
 
-            pos = (
-                session.query(PaperPosition)
-                .filter(PaperPosition.account_id == order.account_id, PaperPosition.ts_code == order.ts_code)
-                .first()
-            )
+            today_s = today_cn().isoformat()
+            rcfg = session.get(RiskConfig, 1)
+            hard_stop_pct = float(rcfg.stock_hard_stop_pct) if rcfg else 0.08
             if order.side == "BUY":
                 acct.cash = round(float(acct.cash) - gross - total_fees, 2)
                 if pos is None:
@@ -151,12 +170,14 @@ class AssistedSignalAdapter(BaseBrokerAdapter):
                         sw_l1_name=order.sw_l1_name,
                         total_shares=filled_qty,
                         sellable_shares=0,  # T+1
+                        locked_today_shares=filled_qty,
+                        locked_date=today_s,
                         avg_cost=avg_fill_price,
-                        entry_date=today_cn().isoformat(),
+                        entry_date=today_s,
                         highest_price_since_entry=avg_fill_price,
                         current_price=avg_fill_price,
-                        stop_loss_price=round(avg_fill_price * 0.92, 2),
-                        atr_stop_price=round(avg_fill_price * 0.92, 2),
+                        stop_loss_price=round(avg_fill_price * (1.0 - hard_stop_pct), 2),
+                        atr_stop_price=round(avg_fill_price * (1.0 - hard_stop_pct), 2),
                         market_value=gross,
                     )
                     session.add(pos)
@@ -164,16 +185,23 @@ class AssistedSignalAdapter(BaseBrokerAdapter):
                     new_total = pos.total_shares + filled_qty
                     pos.avg_cost = round((pos.avg_cost * pos.total_shares + gross) / new_total, 4)
                     pos.total_shares = new_total
-                    pos.current_price = avg_fill_price
-            else:
-                acct.cash = round(float(acct.cash) + gross - total_fees, 2)
-                if pos is not None:
-                    pos.total_shares = max(0, pos.total_shares - filled_qty)
-                    pos.sellable_shares = max(0, pos.sellable_shares - filled_qty)
-                    if pos.total_shares == 0:
-                        session.delete(pos)
+                    if pos.locked_date == today_s:
+                        pos.locked_today_shares = int(pos.locked_today_shares or 0) + filled_qty
                     else:
-                        pos.current_price = avg_fill_price
+                        pos.locked_today_shares = filled_qty
+                        pos.locked_date = today_s
+                    pos.current_price = avg_fill_price
+                    pos.highest_price_since_entry = max(float(pos.highest_price_since_entry or 0.0), avg_fill_price)
+                    pos.stop_loss_price = round(pos.avg_cost * (1.0 - hard_stop_pct), 2)
+            else:
+                assert pos is not None
+                acct.cash = round(float(acct.cash) + gross - total_fees, 2)
+                pos.total_shares = max(0, pos.total_shares - filled_qty)
+                pos.sellable_shares = max(0, pos.sellable_shares - filled_qty)
+                if pos.total_shares == 0:
+                    session.delete(pos)
+                else:
+                    pos.current_price = avg_fill_price
 
             PaperBrokerAdapter._recompute_account_equity(session, acct)
             return {

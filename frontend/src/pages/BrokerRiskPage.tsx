@@ -22,7 +22,8 @@ import {
   SaveOutlined,
   UndoOutlined,
 } from '@ant-design/icons';
-import { api, fmtNum } from '../services/api';
+import { api, extractErrorMsg, fmtNum } from '../services/api';
+import { useAlphaWebSocket } from '../services/ws';
 import { BrokerConfigData, RiskConfigData } from '../types/quant';
 
 export const BrokerRiskPage: React.FC = () => {
@@ -67,6 +68,23 @@ export const BrokerRiskPage: React.FC = () => {
     loadAll();
   }, []);
 
+  const refreshPendingAndLogs = async () => {
+    try {
+      const [pend, logs] = await Promise.all([api.listAssistedPending(), api.getRiskAuditLogs(80)]);
+      setPending(pend);
+      setAuditLogs(logs);
+    } catch {
+      // ignore transient WS refresh glitch
+    }
+  };
+
+  useAlphaWebSocket((evt) => {
+    // Only refresh dynamic queues/logs so unsaved Broker/Risk form edits are NEVER overwritten!
+    if (evt.channel === 'assisted_order' || evt.channel === 'risk_alert') {
+      void refreshPendingAndLogs();
+    }
+  });
+
   const handleSaveBroker = async () => {
     setSavingBroker(true);
     try {
@@ -75,7 +93,7 @@ export const BrokerRiskPage: React.FC = () => {
       setBrokerCfg(updated);
       message.success(`已保存券商网关配置（当前模式: ${updated.active_mode}）`);
     } catch (e: any) {
-      message.error(e?.response?.data?.detail || '保存失败');
+      if (!e?.errorFields) message.error(extractErrorMsg(e, '保存失败'));
     } finally {
       setSavingBroker(false);
     }
@@ -89,7 +107,7 @@ export const BrokerRiskPage: React.FC = () => {
       setRiskCfg(updated);
       message.success('前置风控中间件阈值已生效');
     } catch (e: any) {
-      message.error(e?.response?.data?.detail || '保存失败');
+      if (!e?.errorFields) message.error(extractErrorMsg(e, '保存失败'));
     } finally {
       setSavingRisk(false);
     }
@@ -100,10 +118,15 @@ export const BrokerRiskPage: React.FC = () => {
     setBusyLabel('正在测试推送企业微信 / 钉钉 Webhook 通知...');
     try {
       const res = await api.testWebhooks();
-      const summary = (res.results || []).map((r: any) => `${r.channel}: ${r.sent ? '成功' : r.reason || r.error}`).join(' | ');
-      message.info(summary);
-    } catch {
-      message.error('Webhook 测试请求失败');
+      const summary = (res.results || [])
+        .map(
+          (r: any) =>
+            `${r.channel}: ${r.sent ? '成功' : r.reason || r.error || r.body || (r.status_code ? `HTTP ${r.status_code}` : '推送失败')}`
+        )
+        .join(' | ');
+      message.info(summary || 'Webhook 测试完成');
+    } catch (e: any) {
+      message.error(extractErrorMsg(e, 'Webhook 测试请求失败'));
     } finally {
       setBusyAction('');
       setBusyLabel('');
@@ -317,11 +340,11 @@ export const BrokerRiskPage: React.FC = () => {
               form={manualForm}
               layout="inline"
               size="small"
-              initialValues={{ ts_code: '688187.SH', side: 'BUY', qty: 100 }}
+              initialValues={{ ts_code: '', side: 'BUY', qty: 100 }}
               className="flex flex-wrap gap-2"
             >
-              <Form.Item name="ts_code" rules={[{ required: true }]}>
-                <Input style={{ width: 110 }} placeholder="代码" />
+              <Form.Item name="ts_code" rules={[{ required: true, message: '请输入代码' }]}>
+                <Input style={{ width: 120 }} placeholder="如 600519.SH" />
               </Form.Item>
               <Form.Item name="side">
                 <Select style={{ width: 80 }} options={[{ value: 'BUY', label: '买入' }, { value: 'SELL', label: '卖出' }]} />
@@ -380,9 +403,15 @@ export const BrokerRiskPage: React.FC = () => {
                       setBusyAction(`cancel:${r.order_id}`);
                       setBusyLabel(`正在撤销待确认辅助单 (${r.ts_code})...`);
                       try {
-                        await api.cancelAssistedOrder(r.order_id);
-                        message.info('已撤销待确认辅助单');
-                        await loadAll();
+                        const res = await api.cancelAssistedOrder(r.order_id);
+                        if (res?.ok === false) {
+                          message.warning(res?.reason || res?.reject_reason || res?.message || '撤单被风控或网关拒绝');
+                        } else {
+                          message.info('已撤销待确认辅助单');
+                        }
+                        await refreshPendingAndLogs();
+                      } catch (e: any) {
+                        message.error(extractErrorMsg(e, '撤单请求失败'));
                       } finally {
                         setBusyAction('');
                         setBusyLabel('');

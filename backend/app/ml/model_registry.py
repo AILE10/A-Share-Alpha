@@ -19,7 +19,9 @@ from app.db.models import ModelVersion
 from app.db.sqlite_client import SQLiteDatabase, get_sqlite_db
 from app.factors.definitions import forward_excess_returns
 from app.factors.service import FactorEngine, to_jsonable
+from app.factors.v5_features import build_v5_features
 from app.ml.lgbm_scorer import DEFAULT_ENSEMBLE_SEEDS, EnsembleBooster, LGBMConfig, LGBMScorer, WalkForwardMLResult
+from app.ml.v5_ensemble import V5HeteroConfig, V5HeteroEnsembleModel, V5HeteroScorer
 
 logger = get_logger(__name__)
 
@@ -56,7 +58,10 @@ class ModelRegistry:
 
         ensemble_files: list[str] = []
         ensemble_seeds: list[int] = list(getattr(ml_result, "ensemble_seeds", (42,)))
-        if isinstance(ml_result.latest_booster, EnsembleBooster) and len(ml_result.latest_booster.boosters) > 1:
+        is_v5_hetero = isinstance(ml_result.latest_booster, V5HeteroEnsembleModel)
+        if is_v5_hetero:
+            ml_result.latest_booster.save_bundle(vdir)  # type: ignore[union-attr]
+        elif isinstance(ml_result.latest_booster, EnsembleBooster) and len(ml_result.latest_booster.boosters) > 1:
             ensemble_seeds = list(ml_result.latest_booster.seeds)
             for idx, b_member in enumerate(ml_result.latest_booster.boosters):
                 fname = f"model_seed_{idx}.txt"
@@ -69,6 +74,7 @@ class ModelRegistry:
                 to_jsonable({
                     "version_id": vid,
                     "model_type": model_type,
+                    "is_v5_hetero": is_v5_hetero,
                     "train_start": ml_result.latest_train_range[0],
                     "train_end": ml_result.latest_train_range[1],
                     "embargo_days": embargo_days,
@@ -135,11 +141,14 @@ class ModelRegistry:
             logger.info("Activated model version %s", version_id)
             return self._row_to_dict(target)
 
-    def load_active_booster(self) -> tuple[lgb.Booster | EnsembleBooster, dict]:
+    def load_active_booster(self) -> tuple[lgb.Booster | EnsembleBooster | V5HeteroEnsembleModel, dict]:
         meta = self.get_active()
         if meta is None:
             raise FileNotFoundError("No trained model version found in registry; run retrain first.")
         artifact = Path(meta["artifact_path"])
+        v5_bundle = artifact.parent / "v5_ensemble.pkl"
+        if v5_bundle.exists():
+            return V5HeteroEnsembleModel.load_bundle(artifact.parent), meta
         meta_file = artifact.parent / "metadata.json"
         if meta_file.exists():
             try:
@@ -157,13 +166,13 @@ class ModelRegistry:
     def retrain_and_register(
         self,
         codes: list[str] | None = None,
-        model_type: str = "regression",
+        model_type: str = "v5_hetero",
         feature_names: list[str] | None = None,
-        notes: str = "一键滚动重训",
+        notes: str = "一键滚动重训 (V5-P10 42因子异构多周期)",
         duckdb_client: DuckDBClient | None = None,
         label_horizon: int = 10,
         ensemble_seeds: tuple[int, ...] = DEFAULT_ENSEMBLE_SEEDS,
-        n_estimators: int = 120,
+        n_estimators: int = 100,
         train_window: int = 252,
         test_window: int = 63,
         factor_run=None,
@@ -177,8 +186,34 @@ class ModelRegistry:
         if factor_run is not None:
             f_run = factor_run
         else:
-            _emit("正在加载全市场行情面板并计算四维 20 因子...", 0.08)
+            _emit("正在加载全市场行情面板并计算基础正交因子...", 0.08)
             f_run = FactorEngine(db).build(codes=codes, horizon=label_horizon, compute_analysis=False)
+
+        if model_type == "v5_hetero":
+            _emit(f"正在构建 {len(f_run.panel.codes)} 股 V5 42 因子与风格坐标矩阵...", 0.18)
+            v5_feat = build_v5_features(f_run.panel, f_run.universe.eligible, std_base=f_run.std)
+            embargo = max(10, int(label_horizon))
+            v5_cfg = V5HeteroConfig(
+                embargo_days=embargo,
+                test_window=test_window,
+                fast_train_window=train_window,
+                n_estimators=n_estimators,
+                prod_seeds=ensemble_seeds,
+                feature_names=feature_names if feature_names else list(v5_feat.features_42.keys()),
+            )
+            fold_dir = (get_settings().data_dir / "cache" / "research" / "folds_v5") if codes is None else None
+            ml_res = V5HeteroScorer(v5_cfg).run_walk_forward(
+                panel=f_run.panel,
+                features_42=v5_feat.features_42,
+                eligible=f_run.universe.eligible,
+                adaptive=True,
+                progress_cb=lambda msg, p: _emit(msg, 0.22 + 0.72 * p),
+                fold_cache_dir=fold_dir,
+            )
+            _emit("正在落盘 V5 异构多周期生产快照并切换激活版本...", 0.96)
+            saved = self.save_version(ml_res, model_type="v5_hetero", embargo_days=embargo, activate=True, notes=notes)
+            return saved, ml_res
+
         _emit(f"正在构建 {len(f_run.panel.codes)} 股未来 {label_horizon} 日超额标签...", 0.22)
         fwd_ex = forward_excess_returns(f_run.panel, horizon=label_horizon)
         embargo = max(5, int(label_horizon))

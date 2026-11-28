@@ -10,17 +10,39 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routers import backtest, broker, dashboard, factors, paper, signals
 from app.api.ws_manager import ws_manager
+from app.broker.gateway import reset_broker_gateways
 from app.config import get_settings
 from app.core.calendar import now_cn
 from app.core.logging import get_logger, setup_logging
 from app.core.task_manager import action_task_manager
-from app.db.duckdb_client import get_duckdb
-from app.db.sqlite_client import get_sqlite_db
+from app.db.duckdb_client import get_duckdb, reset_duckdb_singleton
+from app.db.models import BacktestRun, DailyWorkflowRun
+from app.db.sqlite_client import get_sqlite_db, reset_sqlite_singleton
 from app.paper.scheduler import StudioScheduler
 
 logger = get_logger(__name__)
 
 _scheduler: StudioScheduler | None = None
+
+
+def _reconcile_interrupted_runs() -> None:
+    """Recover orphaned RUNNING backtest/workflow rows left behind by an abrupt server restart."""
+    sqlite = get_sqlite_db()
+    with sqlite.session_scope() as session:
+        stale_bt = session.query(BacktestRun).filter(BacktestRun.status == "RUNNING").all()
+        for r in stale_bt:
+            r.status = "FAILED"
+            r.error_message = "后台服务重启中断，请重新发起回测"
+        stale_wf = session.query(DailyWorkflowRun).filter(DailyWorkflowRun.status == "RUNNING").all()
+        for w in stale_wf:
+            w.status = "FAILED"
+            w.summary = "后台服务重启中断，可点击手动补跑"
+        if stale_bt or stale_wf:
+            logger.warning(
+                "Recovered %d interrupted BacktestRun(s) and %d DailyWorkflowRun(s) on startup",
+                len(stale_bt),
+                len(stale_wf),
+            )
 
 
 @asynccontextmanager
@@ -30,6 +52,7 @@ async def lifespan(_app: FastAPI):
     setup_logging(settings.log_level)
     get_duckdb()
     get_sqlite_db()
+    _reconcile_interrupted_runs()
     ws_manager.bind_loop(asyncio.get_running_loop())
     _scheduler = StudioScheduler()
     _scheduler.start()
@@ -40,6 +63,9 @@ async def lifespan(_app: FastAPI):
         if _scheduler is not None:
             _scheduler.stop()
             _scheduler = None
+        reset_broker_gateways()
+        reset_sqlite_singleton()
+        reset_duckdb_singleton()
 
 
 app = FastAPI(
@@ -49,10 +75,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_settings = get_settings()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_settings.cors_origins,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )

@@ -215,9 +215,30 @@ class DataSyncService:
             raise DataProviderError("All providers failed to return trade calendar")
         cal = pd.DataFrame({"trade_date": dates})
         cal["is_open"] = True
-        cal["prev_trade_date"] = cal["trade_date"].shift(1)
-        cal["next_trade_date"] = cal["trade_date"].shift(-1)
-        return self.db.upsert_df("trade_calendar", cal)
+        cal["prev_trade_date"] = None
+        cal["next_trade_date"] = None
+        n = self.db.upsert_df("trade_calendar", cal)
+        # Recompute linked prev/next pointers across the entire table so incremental slices never sever the chain
+        try:
+            self.db.execute(
+                """
+                UPDATE trade_calendar AS t
+                SET prev_trade_date = sub.prev_d,
+                    next_trade_date = sub.next_d
+                FROM (
+                    SELECT
+                        trade_date,
+                        LAG(trade_date) OVER (ORDER BY trade_date) AS prev_d,
+                        LEAD(trade_date) OVER (ORDER BY trade_date) AS next_d
+                    FROM trade_calendar
+                    WHERE is_open = TRUE
+                ) AS sub
+                WHERE t.trade_date = sub.trade_date
+                """
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("trade_calendar prev/next rebuild skipped: %s", exc)
+        return n
 
     def sync_stock_basic(self, with_industry: bool = True) -> int:
         base = pd.DataFrame()
@@ -351,19 +372,35 @@ class DataSyncService:
             return bars
 
         anchor_val: float | None = None
+        # Check if first_dt has an authoritative corporate action ex-date in this fetch
+        first_ca: dict | None = None
+        if isinstance(ca_attr, list):
+            for rec in ca_attr:
+                if str(rec.get("ex_date", ""))[:10] == str(first_dt):
+                    first_ca = rec
+                    break
+        elif isinstance(ca_attr, pd.DataFrame) and not ca_attr.empty and "ex_date" in ca_attr.columns:
+            m_ca = ca_attr[pd.to_datetime(ca_attr["ex_date"]).dt.date == first_dt]
+            if not m_ca.empty:
+                first_ca = m_ca.iloc[0].to_dict()
+
+        def _chain_anchor(a_dt: date, a_adj: float, a_close: float) -> float:
+            if a_dt == first_dt:
+                return a_adj
+            if first_ca is not None and a_close > 0:
+                sm = float(first_ca.get("split_mult") or 1.0)
+                cd = float(first_ca.get("cash_div") or 0.0)
+                ex_ref = max((a_close - cd) / max(sm, 1e-6), 0.01)
+                if abs(ex_ref - a_close) > 1e-6:
+                    return a_adj * (a_close / ex_ref)
+            return a_adj
+
         if anchor_map is not None:
             hit = anchor_map.get(ts_code)
             if hit is not None:
                 a_dt, a_adj, a_close = hit
-                if a_dt == first_dt and a_adj > 0:
-                    anchor_val = a_adj
-                elif a_dt < first_dt and a_adj > 0:
-                    # Chain across boundary day if no exact overlap
-                    ex_ref = float(bars["pre_close"].iloc[0]) if pd.notna(bars["pre_close"].iloc[0]) else a_close
-                    if ex_ref > 0 and a_close > 0 and abs(ex_ref - a_close) > 1e-6:
-                        anchor_val = a_adj * (a_close / ex_ref)
-                    else:
-                        anchor_val = a_adj
+                if a_adj > 0:
+                    anchor_val = _chain_anchor(a_dt, a_adj, a_close)
         else:
             row = self.db.query_df(
                 "SELECT trade_date, adj_factor, close FROM daily_bars "
@@ -375,11 +412,7 @@ class DataSyncService:
                 a_adj = float(row["adj_factor"].iloc[0])
                 a_close = float(row["close"].iloc[0])
                 if np.isfinite(a_adj) and a_adj > 0:
-                    if a_dt == first_dt:
-                        anchor_val = a_adj
-                    else:
-                        ex_ref = float(bars["pre_close"].iloc[0]) if pd.notna(bars["pre_close"].iloc[0]) else a_close
-                        anchor_val = a_adj * (a_close / ex_ref) if (ex_ref > 0 and a_close > 0 and abs(ex_ref - a_close) > 1e-6) else a_adj
+                    anchor_val = _chain_anchor(a_dt, a_adj, a_close)
 
         if anchor_val is not None and anchor_val > 0 and abs(anchor_val - first_adj) / anchor_val > 1e-7:
             bars["adj_factor"] = bars["adj_factor"].astype(float) * (anchor_val / first_adj)
@@ -427,9 +460,26 @@ class DataSyncService:
             code = normalize_ts_code(code)
             try:
                 bars, source = self._fetch_bars_primary_and_backup(code, start, end, is_st_hint=st_map.get(code, False))
-                # Fill first-day pre_close if missing
+                # Fill missing seam pre_close from prior stored DuckDB bar (never overwrite seam with open!)
                 if bars["pre_close"].isna().any():
-                    bars["pre_close"] = bars["pre_close"].fillna(bars["close"].shift(1)).fillna(bars["open"])
+                    bars["pre_close"] = bars["pre_close"].fillna(bars["close"].shift(1))
+                    if pd.isna(bars["pre_close"].iloc[0]):
+                        first_d = pd.to_datetime(bars["trade_date"].iloc[0]).date()
+                        prev_row = self.db.query_df(
+                            "SELECT trade_date, close, pre_close FROM daily_bars "
+                            "WHERE ts_code = ? AND trade_date <= ? ORDER BY trade_date DESC LIMIT 1",
+                            [code, first_d],
+                        )
+                        if not prev_row.empty:
+                            p_dt = pd.to_datetime(prev_row["trade_date"].iloc[0]).date()
+                            seam_pc = (
+                                float(prev_row["pre_close"].iloc[0])
+                                if (p_dt == first_d and pd.notna(prev_row["pre_close"].iloc[0]) and float(prev_row["pre_close"].iloc[0]) > 0)
+                                else float(prev_row["close"].iloc[0])
+                            )
+                            if seam_pc > 0:
+                                bars.loc[bars.index[0], "pre_close"] = seam_pc
+                    bars["pre_close"] = bars["pre_close"].fillna(bars["open"])
                 limits = [calc_limit_prices(pc, code, bool(st)) for pc, st in zip(bars["pre_close"], bars["is_st"])]
                 bars["limit_up"] = [x[0] for x in limits]
                 bars["limit_down"] = [x[1] for x in limits]
@@ -641,7 +691,8 @@ class DataSyncService:
                 skipped = [c for c in norm_codes if c in done_set]
 
         if pending:
-            fast_ak = AKShareProvider(request_interval=0.05) if isinstance(self.primary, AKShareProvider) else self.primary
+            own_fast_ak = isinstance(self.primary, AKShareProvider)
+            fast_ak = AKShareProvider(request_interval=0.05) if own_fast_ak else self.primary
             buffer_frames: list[pd.DataFrame] = []
             done = 0
             total = len(norm_codes)
@@ -665,24 +716,10 @@ class DataSyncService:
                 report.capital_flow_rows += self.db.upsert_df("capital_flow_daily", combined)
                 buffer_frames.clear()
 
-            if workers <= 1 or not isinstance(fast_ak, AKShareProvider):
-                for code in pending:
-                    c, cf, err = _fetch_one(code)
-                    done += 1
-                    if cf is not None and not cf.empty:
-                        buffer_frames.append(cf)
-                    else:
-                        report.capital_flow_degraded.append(c)
-                        logger.debug("capital flow %s unavailable -> %s", c, err)
-                    if len(buffer_frames) >= batch_size:
-                        _flush()
-                    if progress:
-                        progress(f"capital_flow ({len(skipped) + done}/{total}) {c}", (len(skipped) + done) / max(1, total))
-            else:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, 8))) as pool:
-                    futs = [pool.submit(_fetch_one, c) for c in pending]
-                    for fut in concurrent.futures.as_completed(futs):
-                        c, cf, err = fut.result()
+            try:
+                if workers <= 1 or not isinstance(fast_ak, AKShareProvider):
+                    for code in pending:
+                        c, cf, err = _fetch_one(code)
                         done += 1
                         if cf is not None and not cf.empty:
                             buffer_frames.append(cf)
@@ -693,7 +730,25 @@ class DataSyncService:
                             _flush()
                         if progress:
                             progress(f"capital_flow ({len(skipped) + done}/{total}) {c}", (len(skipped) + done) / max(1, total))
-            _flush()
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, 8))) as pool:
+                        futs = [pool.submit(_fetch_one, c) for c in pending]
+                        for fut in concurrent.futures.as_completed(futs):
+                            c, cf, err = fut.result()
+                            done += 1
+                            if cf is not None and not cf.empty:
+                                buffer_frames.append(cf)
+                            else:
+                                report.capital_flow_degraded.append(c)
+                                logger.debug("capital flow %s unavailable -> %s", c, err)
+                            if len(buffer_frames) >= batch_size:
+                                _flush()
+                            if progress:
+                                progress(f"capital_flow ({len(skipped) + done}/{total}) {c}", (len(skipped) + done) / max(1, total))
+                _flush()
+            finally:
+                if own_fast_ak:
+                    fast_ak.close()
         elif progress:
             progress("capital_flow already up-to-date (resumed)", 1.0)
 
@@ -982,11 +1037,11 @@ class DataSyncService:
         basic_st = self.db.query_df("SELECT ts_code, is_st_latest FROM stock_basic")
         st_map = dict(zip(basic_st["ts_code"], basic_st["is_st_latest"].astype(bool))) if not basic_st.empty else {}
 
-        # Pre-load multiplicative adj_factor anchor at/before `start` for seamless incremental stitching
+        # Pre-load multiplicative adj_factor & seam pre_close anchor at/before `start` for seamless incremental stitching
         anchor_df = self.db.query_df(
             """
-            SELECT ts_code, trade_date, adj_factor, close FROM (
-                SELECT ts_code, trade_date, adj_factor, close,
+            SELECT ts_code, trade_date, adj_factor, close, pre_close FROM (
+                SELECT ts_code, trade_date, adj_factor, close, pre_close,
                        ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY trade_date DESC) AS rn
                 FROM daily_bars
                 WHERE trade_date <= ?
@@ -994,12 +1049,13 @@ class DataSyncService:
             """,
             [start],
         )
-        anchor_map: dict[str, tuple[date, float, float]] = {}
+        anchor_map: dict[str, tuple[date, float, float, float]] = {}
         if not anchor_df.empty:
             anchor_df["trade_date"] = pd.to_datetime(anchor_df["trade_date"]).dt.date
             for r in anchor_df.itertuples(index=False):
                 if pd.notna(r.adj_factor) and float(r.adj_factor) > 0:
-                    anchor_map[str(r.ts_code)] = (r.trade_date, float(r.adj_factor), float(r.close or 0.0))
+                    pc_val = float(r.pre_close) if pd.notna(r.pre_close) and float(r.pre_close) > 0 else 0.0
+                    anchor_map[str(r.ts_code)] = (r.trade_date, float(r.adj_factor), float(r.close or 0.0), pc_val)
 
         fast_primary = AKShareProvider(request_interval=0.05)
 
@@ -1025,7 +1081,32 @@ class DataSyncService:
                     bars["is_suspended"] = bars["volume"].fillna(0) <= 0
 
                 if bars["pre_close"].isna().any():
-                    bars["pre_close"] = bars["pre_close"].fillna(bars["close"].shift(1)).fillna(bars["open"])
+                    bars["pre_close"] = bars["pre_close"].fillna(bars["close"].shift(1))
+                    if pd.isna(bars["pre_close"].iloc[0]):
+                        hit = anchor_map.get(code)
+                        first_d = pd.to_datetime(bars["trade_date"].iloc[0]).date()
+                        if hit is not None:
+                            if hit[0] == first_d and hit[3] > 0:
+                                # Existing trading day at seam: preserve exact stored pre_close, NEVER overwrite with its own close!
+                                bars.loc[bars.index[0], "pre_close"] = hit[3]
+                            elif hit[0] < first_d and hit[2] > 0:
+                                seam_pc = hit[2]
+                                ca_raw = bars.attrs.get("corporate_actions")
+                                if isinstance(ca_raw, pd.DataFrame) and not ca_raw.empty and "ex_date" in ca_raw.columns:
+                                    ex_hits = ca_raw[pd.to_datetime(ca_raw["ex_date"]).dt.date == first_d]
+                                    if not ex_hits.empty:
+                                        sm = float(ex_hits.iloc[-1].get("split_mult") or 1.0)
+                                        cd = float(ex_hits.iloc[-1].get("cash_div") or 0.0)
+                                        if sm > 0 and (abs(sm - 1.0) > 1e-6 or cd > 1e-6):
+                                            seam_pc = round(max((seam_pc - cd) / sm, 0.01), 4)
+                                bars.loc[bars.index[0], "pre_close"] = seam_pc
+                    bars["pre_close"] = bars["pre_close"].fillna(bars["open"])
+                    if "amplitude" in bars.columns and pd.isna(bars["amplitude"].iloc[0]):
+                        pc0 = float(bars["pre_close"].iloc[0] or 0.0)
+                        if pc0 > 0:
+                            bars.loc[bars.index[0], "amplitude"] = round(
+                                (float(bars["high"].iloc[0]) - float(bars["low"].iloc[0])) / pc0 * 100.0, 2
+                            )
                 limits = [calc_limit_prices(pc, code, bool(st)) for pc, st in zip(bars["pre_close"], bars["is_st"])]
                 bars["limit_up"] = [x[0] for x in limits]
                 bars["limit_down"] = [x[1] for x in limits]
@@ -1158,7 +1239,7 @@ class DataSyncService:
 
         now = now_cn()
         # Before 15:15 CN market close, cap daily bar sync at yesterday to avoid partial intraday bars
-        end = (now.date() - timedelta(days=1)) if (now.hour < 15 or (now.hour == 15 and now.minute < 15)) else now.date()
+        raw_end = (now.date() - timedelta(days=1)) if (now.hour < 15 or (now.hour == 15 and now.minute < 15)) else now.date()
         if ts_codes is None:
             ts_codes = self.db.query_df("SELECT DISTINCT ts_code FROM daily_bars")["ts_code"].tolist()
         # Use latest COMPLETE trading date (>=30% stock coverage) so partial trailing rows never skip unsynced stocks
@@ -1169,10 +1250,23 @@ class DataSyncService:
             SELECT MAX(dc.trade_date) FROM dc, mx WHERE dc.cnt >= GREATEST(1, mx.peak * 0.30)
             """
         )
-        start = (pd.to_datetime(last).date() - timedelta(days=lookback_days)) if last is not None else end - timedelta(days=730)
-        _emit(f"正在同步交易日历与基准指数 ({start} ~ {end})...", 0.06)
-        self.sync_calendar(start - timedelta(days=30), end + timedelta(days=30))
+        start = (pd.to_datetime(last).date() - timedelta(days=lookback_days)) if last is not None else raw_end - timedelta(days=730)
+        _emit(f"正在同步交易日历与基准指数 ({start} ~ {raw_end})...", 0.06)
+        self.sync_calendar(start - timedelta(days=30), raw_end + timedelta(days=30))
+        # Snap `end` to the latest OPEN trading day <= raw_end so weekends/holidays never trigger 4,111-stock re-syncs!
+        snapped_end = self.db.query_scalar(
+            "SELECT MAX(trade_date) FROM trade_calendar WHERE is_open = TRUE AND trade_date <= ?",
+            [raw_end],
+        )
+        end = pd.to_datetime(snapped_end).date() if snapped_end is not None else raw_end
         self.sync_index(start - timedelta(days=120), end)
+        # Keep ST designations & listings fresh if stock_basic hasn't been updated today
+        try:
+            sb_upd = self.db.query_scalar("SELECT MAX(updated_at) FROM stock_basic")
+            if sb_upd is None or pd.to_datetime(sb_upd).date() < end:
+                self.sync_stock_basic(with_industry=False)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Incremental stock_basic refresh skipped: %s", exc)
         _emit(f"正在并发增量同步 {len(ts_codes)} 只股票日线 ({start} ~ {end})...", 0.14)
         report = self.sync_daily_bars_parallel(
             ts_codes,
@@ -1186,12 +1280,19 @@ class DataSyncService:
             enrich_baostock=False,
             progress=lambda msg, p: _emit(msg, 0.14 + 0.68 * p),
         )
-        _emit("正在同步最新真实主力资金流...", 0.84)
-        # Fast 1-call real bulk capital flow update for today (EM rank -> THS fallback)
-        self.sync_capital_flow_today(ts_codes, report=report)
+        # Only persist finalized post-close bulk capital flow (never unclosed intraday snapshots before 15:15!)
+        after_close = (now.hour > 15) or (now.hour == 15 and now.minute >= 15)
+        if end < now.date() or after_close:
+            _emit("正在同步最新真实主力资金流...", 0.84)
+            self.sync_capital_flow_today(ts_codes, trade_date=end, report=report)
         return report
 
     def close(self) -> None:
+        try:
+            if hasattr(self.primary, "close"):
+                self.primary.close()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self.backup.logout()
         except Exception:  # noqa: BLE001

@@ -8,7 +8,7 @@ from app.backtest.matching import BarQuote, match_order
 from app.broker.base import BaseBrokerAdapter, OrderReceipt, OrderRequest
 from app.core.calendar import today_cn
 from app.core.constants import DEFAULT_SLIPPAGE_BPS
-from app.db.models import PaperAccount, PaperOrder, PaperPosition
+from app.db.models import PaperAccount, PaperOrder, PaperPosition, RiskConfig
 from app.db.sqlite_client import SQLiteDatabase, get_sqlite_db
 
 
@@ -84,6 +84,9 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
 
             if fill.filled:
                 acct.cash = round(float(acct.cash) + fill.net_cash_delta, 2)
+                today_s = today_cn().isoformat()
+                rcfg = session.get(RiskConfig, 1)
+                hard_stop_pct = float(rcfg.stock_hard_stop_pct) if rcfg else 0.08
                 if req.side == "BUY":
                     if pos is None:
                         pos = PaperPosition(
@@ -93,12 +96,14 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
                             sw_l1_name=req.sw_l1_name,
                             total_shares=fill.filled_qty,
                             sellable_shares=0,  # T+1 locked today!
+                            locked_today_shares=fill.filled_qty,
+                            locked_date=today_s,
                             avg_cost=fill.exec_price,
-                            entry_date=today_cn().isoformat(),
+                            entry_date=today_s,
                             highest_price_since_entry=fill.exec_price,
                             current_price=fill.exec_price,
-                            stop_loss_price=req.stop_loss_price or round(fill.exec_price * 0.92, 2),
-                            atr_stop_price=req.stop_loss_price or round(fill.exec_price * 0.92, 2),
+                            stop_loss_price=req.stop_loss_price or round(fill.exec_price * (1.0 - hard_stop_pct), 2),
+                            atr_stop_price=req.stop_loss_price or round(fill.exec_price * (1.0 - hard_stop_pct), 2),
                             market_value=round(fill.filled_qty * fill.exec_price, 2),
                             unrealized_pnl=0.0,
                             unrealized_pnl_pct=0.0,
@@ -110,7 +115,14 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
                             (pos.avg_cost * pos.total_shares + fill.exec_price * fill.filled_qty) / new_total, 4
                         )
                         pos.total_shares = new_total
+                        if pos.locked_date == today_s:
+                            pos.locked_today_shares = int(pos.locked_today_shares or 0) + fill.filled_qty
+                        else:
+                            pos.locked_today_shares = fill.filled_qty
+                            pos.locked_date = today_s
                         pos.current_price = fill.exec_price
+                        pos.highest_price_since_entry = max(float(pos.highest_price_since_entry or 0.0), fill.exec_price)
+                        pos.stop_loss_price = round(pos.avg_cost * (1.0 - hard_stop_pct), 2)
                         pos.market_value = round(pos.total_shares * fill.exec_price, 2)
                 else:
                     assert pos is not None
@@ -142,27 +154,50 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
 
     @staticmethod
     def _recompute_account_equity(session, acct: PaperAccount) -> None:
+        from datetime import date as _date
+
         from app.broker.drawdown_fuse import compute_rolling_peak
-        from app.db.models import PaperNavDaily
+        from app.db.models import PaperNavDaily, RiskConfig
 
         # Flush newly added / deleted positions before querying (SessionLocal uses autoflush=False)
         session.flush()
         positions = session.query(PaperPosition).filter(PaperPosition.account_id == acct.account_id).all()
         mv = sum(p.total_shares * (p.current_price or p.avg_cost) for p in positions)
         acct.total_equity = round(float(acct.cash) + mv, 2)
-        nav_rows = (
-            session.query(PaperNavDaily.total_equity)
-            .filter(PaperNavDaily.account_id == acct.account_id)
-            .order_by(PaperNavDaily.trade_date.desc())
-            .limit(90)
-            .all()
-        )
+        nav_q = session.query(PaperNavDaily.total_equity).filter(PaperNavDaily.account_id == acct.account_id)
+        if acct.fuse_reset_date:
+            try:
+                reset_d = _date.fromisoformat(str(acct.fuse_reset_date)[:10])
+                nav_q = nav_q.filter(PaperNavDaily.trade_date >= reset_d)
+            except ValueError:
+                pass
+        nav_rows = nav_q.order_by(PaperNavDaily.trade_date.desc()).limit(90).all()
         hist_eq = [float(r[0]) for r in reversed(nav_rows)]
         acct.peak_equity = round(
             compute_rolling_peak(hist_eq, acct.total_equity, acct.peak_equity, window_days=90),
             2,
         )
         acct.current_drawdown = round(acct.total_equity / max(acct.peak_equity, 1.0) - 1.0, 6)
+
+        # Synchronize fuse_status immediately on every equity update (preserving sticky HALTED!)
+        rcfg = session.get(RiskConfig, 1)
+        warn_pct = float(rcfg.drawdown_warn_pct) if rcfg else 0.11
+        halt_pct = float(rcfg.drawdown_halt_pct) if rcfg else 0.12
+        if acct.current_drawdown <= -halt_pct:
+            acct.fuse_status = "HALTED"
+        elif acct.fuse_status == "HALTED":
+            # Sticky HALTED: only auto-releases if drawdown recovers comfortably above half-warn (or manual fuse-reset)
+            if acct.current_drawdown > -warn_pct * 0.5:
+                acct.fuse_status = "NORMAL"
+        elif acct.current_drawdown <= -warn_pct:
+            acct.fuse_status = "WARNING"
+        elif acct.fuse_status == "WARNING":
+            # Hysteresis matching drawdown_fuse.py: only release WARNING once drawdown recovers above -60% of warn
+            if acct.current_drawdown > -warn_pct * 0.60:
+                acct.fuse_status = "NORMAL"
+        else:
+            acct.fuse_status = "NORMAL"
+
         for p in positions:
             p.market_value = round(p.total_shares * (p.current_price or p.avg_cost), 2)
             cost_basis = p.total_shares * p.avg_cost
