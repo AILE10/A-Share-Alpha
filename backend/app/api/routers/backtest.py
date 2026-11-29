@@ -26,6 +26,7 @@ from app.core.constants import (
     DEFAULT_BULL_MOM_H120_WEIGHT,
     DEFAULT_BULL_MOM_RET20_WEIGHT,
     DEFAULT_DRAWDOWN_WARN_PCT,
+    DEFAULT_ENABLE_SOFT_DD_BRAKE,
     DEFAULT_EQUITY_BUDGET_SCALE,
     DEFAULT_HOLDING_MODE,
     DEFAULT_INV_VOL_BETA,
@@ -37,6 +38,12 @@ from app.core.constants import (
     DEFAULT_NON_BULL_DL250_WEIGHT,
     DEFAULT_REGIME_PROFILE,
     DEFAULT_SCORE_ALPHA,
+    DEFAULT_SOFT_DD_FLOOR_MULT,
+    DEFAULT_SOFT_DD_HARD_PCT,
+    DEFAULT_SOFT_DD_PEAK_WINDOW,
+    DEFAULT_SOFT_DD_REC_FLOOR,
+    DEFAULT_SOFT_DD_REC_MA,
+    DEFAULT_SOFT_DD_WARN_PCT,
     DEFAULT_TARGET_HOLDINGS,
     DEFAULT_TRANCHE_STEP_DAYS,
     DEFAULT_WARN_EXPOSURE_MULT,
@@ -62,7 +69,7 @@ _JOBS: dict[str, dict] = {}
 
 
 class BacktestRunRequest(BaseModel):
-    name: str = "Champion V5-P10 进取满攻全市场回测"
+    name: str = "Champion V5-P10+ 软回撤刹车全市场回测"
     start_date: date | None = None
     end_date: date | None = None
     model_mode: str = Field(default=DEFAULT_MODEL_MODE, pattern="^(v5_hetero|lambdarank|regression)$")
@@ -79,6 +86,13 @@ class BacktestRunRequest(BaseModel):
     min_mcap_yi: float = Field(default=DEFAULT_MIN_MCAP_YI, ge=0.0, le=500.0)
     equity_budget_scale: float = Field(default=DEFAULT_EQUITY_BUDGET_SCALE, ge=0.20, le=1.0)
     enable_rescue_l3: bool = True
+    enable_soft_dd_brake: bool = DEFAULT_ENABLE_SOFT_DD_BRAKE
+    soft_dd_warn_pct: float = Field(default=DEFAULT_SOFT_DD_WARN_PCT, ge=0.02, le=0.20)
+    soft_dd_hard_pct: float = Field(default=DEFAULT_SOFT_DD_HARD_PCT, ge=0.05, le=0.30)
+    soft_dd_floor_mult: float = Field(default=DEFAULT_SOFT_DD_FLOOR_MULT, ge=0.0, le=0.80)
+    soft_dd_peak_window: int = Field(default=DEFAULT_SOFT_DD_PEAK_WINDOW, ge=0, le=500)
+    soft_dd_rec_ma: int = Field(default=DEFAULT_SOFT_DD_REC_MA, ge=0, le=60)
+    soft_dd_rec_floor: float = Field(default=DEFAULT_SOFT_DD_REC_FLOOR, ge=0.0, le=1.0)
     rebalance_days: int = Field(default=10, ge=1, le=20)
     min_hold_days: int = Field(default=10, ge=1, le=30)
     deep_exit_rank: int = Field(default=150, ge=40, le=500)
@@ -181,6 +195,13 @@ def _build_configs(req: BacktestRunRequest) -> tuple[LGBMConfig, BacktestConfig,
         min_mcap_yi=req.min_mcap_yi,
         equity_budget_scale=req.equity_budget_scale,
         enable_rescue_l3=req.enable_rescue_l3,
+        enable_soft_dd_brake=req.enable_soft_dd_brake,
+        soft_dd_warn_pct=req.soft_dd_warn_pct,
+        soft_dd_hard_pct=req.soft_dd_hard_pct,
+        soft_dd_floor_mult=req.soft_dd_floor_mult,
+        soft_dd_peak_window=req.soft_dd_peak_window,
+        soft_dd_rec_ma=req.soft_dd_rec_ma,
+        soft_dd_rec_floor=req.soft_dd_rec_floor,
         rebalance_days=req.rebalance_days,
         min_hold_days=req.min_hold_days,
         deep_exit_rank=req.deep_exit_rank,
@@ -529,6 +550,10 @@ def list_backtest_runs(limit: Annotated[int, Query(ge=1, le=200)] = 30) -> list[
                 "holding_mode": cfg.get("holding_mode", m.get("holding_mode", DEFAULT_HOLDING_MODE)),
                 "regime_profile": cfg.get("regime_profile", DEFAULT_REGIME_PROFILE),
                 "enable_rescue_l3": cfg.get("enable_rescue_l3", True),
+                "enable_soft_dd_brake": cfg.get("enable_soft_dd_brake", m.get("enable_soft_dd_brake", False)),
+                "soft_dd_warn_pct": cfg.get("soft_dd_warn_pct", m.get("soft_dd_warn_pct", DEFAULT_SOFT_DD_WARN_PCT)),
+                "soft_dd_hard_pct": cfg.get("soft_dd_hard_pct", m.get("soft_dd_hard_pct", DEFAULT_SOFT_DD_HARD_PCT)),
+                "soft_dd_peak_window": cfg.get("soft_dd_peak_window", m.get("soft_dd_peak_window", DEFAULT_SOFT_DD_PEAK_WINDOW)),
                 "n_tranches": cfg.get("n_tranches", m.get("n_tranches", DEFAULT_N_TRANCHES)),
                 "tranche_step_days": cfg.get("tranche_step_days", m.get("tranche_step_days", DEFAULT_TRANCHE_STEP_DAYS)),
                 "score_alpha": cfg.get("score_alpha", m.get("score_alpha", DEFAULT_SCORE_ALPHA)),

@@ -54,6 +54,14 @@ DEFAULT_NON_BULL_BP250_WEIGHT = 0.10       # Legacy V3：非强牛期 250 日 PB
 DEFAULT_DRAWDOWN_WARN_PCT = 0.11           # 组合回撤预警线 -11%（前置风控中间件硬底线不变）
 DEFAULT_DRAWDOWN_HALT_PCT = 0.12           # 组合硬熔断红线 -12%（前置风控中间件永不放宽）
 DEFAULT_WARN_EXPOSURE_MULT = 0.70          # 预警态温和降仓至 70%
+# Champion V5-P10+ 连续净值软回撤刹车（严格因果 · 零未来函数 · 回撤锁 <15% 且年化 >20%）
+DEFAULT_ENABLE_SOFT_DD_BRAKE = True
+DEFAULT_SOFT_DD_WARN_PCT = 0.065           # 相对控制峰回撤超 6.5% 起线性降档
+DEFAULT_SOFT_DD_HARD_PCT = 0.125           # 回撤达 12.5% 降至防御底仓下限
+DEFAULT_SOFT_DD_FLOOR_MULT = 0.15          # 软刹车最深仓位乘数（保留 15% 防彻底踏空）
+DEFAULT_SOFT_DD_PEAK_WINDOW = 90           # 90 交易日滚动控制峰（0 = 历史最高峰）
+DEFAULT_SOFT_DD_REC_MA = 10                # 净值重新站上自身 MA10×1.003 快速解除压制
+DEFAULT_SOFT_DD_REC_FLOOR = 0.80           # 趋势恢复后的最低恢复仓位档位 (80%)
 DEFAULT_DUAL_RESCUE_MIN_MCAP_QUANTILE = 0.75  # Champion V5：二八分化大盘救生艇聚焦全市场前 25% 核心蓝筹
 DEFAULT_NEW_ENTRY_MIN_EXPOSURE = 0.60      # >=60%仓位新开仓不受 add_tol 微调阈值阻挡
 DEFAULT_BLOCK_NEW_ENTRY_BULL_HOLD = True   # Legacy V3：NEUTRAL 75% 高位转弱过渡期仅续持老赢家

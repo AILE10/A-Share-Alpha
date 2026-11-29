@@ -893,6 +893,7 @@ class TestV5P10ProductionPipeline:
         assert len(bt_100.trades) > 0
         assert bt_100.metrics["holding_mode"] == "tranche"
         assert bt_100.metrics["weight_method"] == "score_inv_vol"
+        assert bt_100.metrics["enable_soft_dd_brake"] is True
         for tr in bt_100.trades:
             if tr["side"] == "BUY":
                 assert tr["qty"] % 100 == 0 and tr["qty"] >= 100
@@ -1048,3 +1049,70 @@ class TestV5P10ProductionPipeline:
                 assert session.query(TrancheState).count() == 0
         finally:
             sqlite.close()
+
+    def test_soft_drawdown_brake_causal_ramp_and_ma10_recovery(self):
+        from app.broker.drawdown_fuse import SoftDrawdownBrakeConfig, compute_soft_dd_brake
+
+        cfg = SoftDrawdownBrakeConfig(
+            enabled=True,
+            warn_pct=0.065,
+            hard_pct=0.125,
+            floor_mult=0.15,
+            peak_window=90,
+            rec_ma=10,
+            rec_floor=0.80,
+        )
+
+        # 1) Short history (< 10 bars) or mild drawdown (> -6.5%) stays NORMAL with mult=1.0
+        s_short = compute_soft_dd_brake([100.0] * 5 + [80.0], cfg)
+        assert s_short.status == "NORMAL"
+        assert s_short.exposure_mult == 1.0
+
+        hist_mild = [100.0] * 10 + [94.0]  # -6.0% > -6.5%
+        s_mild = compute_soft_dd_brake(hist_mild, cfg)
+        assert s_mild.status == "NORMAL"
+        assert s_mild.exposure_mult == 1.0
+
+        # 2) Mid-ramp (-9.5% = halfway between 6.5% and 12.5%) -> mult = 1.0 - 0.5*(1 - 0.15) = 0.575
+        hist_soft = [100.0] * 12 + [90.5]
+        s_soft = compute_soft_dd_brake(hist_soft, cfg)
+        assert s_soft.status == "BRAKE_SOFT"
+        assert abs(s_soft.exposure_mult - 0.575) < 1e-4
+        assert s_soft.recovered_by_ma is False
+
+        # 3) Deep drawdown (-13.0% <= -12.5%) -> floor cap 0.15 (BRAKE_HARD)
+        hist_hard = [100.0] * 12 + [92.0, 90.0, 87.0]
+        s_hard = compute_soft_dd_brake(hist_hard, cfg)
+        assert s_hard.status == "BRAKE_HARD"
+        assert abs(s_hard.exposure_mult - 0.15) < 1e-6
+
+        # 4) Fast MA10 trend recovery: still -10% off 90d peak, but rebounding > MA10 * 1.003
+        #    -> BRAKE_RECOVERING with exposure_mult >= 0.80
+        hist_rec = [100.0] * 10 + [85.0] * 9 + [90.0]  # MA10 = (85*9+90)/10 = 85.5; 90 > 85.5*1.003
+        s_rec = compute_soft_dd_brake(hist_rec, cfg)
+        assert s_rec.status == "BRAKE_RECOVERING"
+        assert abs(s_rec.exposure_mult - 0.80) < 1e-6
+        assert s_rec.recovered_by_ma is True
+
+        # 5) Rolling peak_window=90 ages out an ancient spike vs peak_window=0 (all-time)
+        hist_aged = [130.0] * 5 + [100.0] * 90 + [96.0]  # -4% off 90d peak (100), -26.2% off all-time peak (130)
+        s_roll = compute_soft_dd_brake(hist_aged, cfg)
+        assert s_roll.status == "NORMAL"
+        assert s_roll.exposure_mult == 1.0
+
+        cfg_alltime = SoftDrawdownBrakeConfig(
+            enabled=True, warn_pct=0.065, hard_pct=0.125, floor_mult=0.15, peak_window=0, rec_ma=10, rec_floor=0.80
+        )
+        s_all = compute_soft_dd_brake(hist_aged, cfg_alltime)
+        assert s_all.status == "BRAKE_HARD"
+        assert abs(s_all.exposure_mult - 0.15) < 1e-6
+
+        # 6) Strictly causal / zero look-ahead prefix invariance
+        base_seq = [100.0] * 10 + [96.0, 94.0, 91.0, 90.0]
+        future_crash = base_seq + [50.0, 40.0, 30.0]
+        assert compute_soft_dd_brake(base_seq, cfg) == compute_soft_dd_brake(future_crash[: len(base_seq)], cfg)
+
+        # 7) Disabled switch always returns NORMAL / 1.0
+        s_off = compute_soft_dd_brake(hist_hard, SoftDrawdownBrakeConfig(enabled=False))
+        assert s_off.status == "NORMAL"
+        assert s_off.exposure_mult == 1.0

@@ -27,7 +27,13 @@ import pandas as pd
 
 from app.backtest.matching import BarQuote, match_order, round_buy_lots
 from app.backtest.metrics import compute_backtest_metrics
-from app.broker.drawdown_fuse import DrawdownFuseConfig, DrawdownFuseState, step_drawdown_fuse
+from app.broker.drawdown_fuse import (
+    DrawdownFuseConfig,
+    DrawdownFuseState,
+    SoftDrawdownBrakeConfig,
+    compute_soft_dd_brake,
+    step_drawdown_fuse,
+)
 from app.core.constants import (
     BENCHMARK_CSI1000,
     BENCHMARK_CSI300,
@@ -37,6 +43,7 @@ from app.core.constants import (
     DEFAULT_BULL_MOM_RET20_WEIGHT,
     DEFAULT_DRAWDOWN_HALT_PCT,
     DEFAULT_DRAWDOWN_WARN_PCT,
+    DEFAULT_ENABLE_SOFT_DD_BRAKE,
     DEFAULT_EQUITY_BUDGET_SCALE,
     DEFAULT_HOLDING_MODE,
     DEFAULT_INV_VOL_BETA,
@@ -51,6 +58,12 @@ from app.core.constants import (
     DEFAULT_REBALANCE_DAYS,
     DEFAULT_SCORE_ALPHA,
     DEFAULT_SLIPPAGE_BPS,
+    DEFAULT_SOFT_DD_FLOOR_MULT,
+    DEFAULT_SOFT_DD_HARD_PCT,
+    DEFAULT_SOFT_DD_PEAK_WINDOW,
+    DEFAULT_SOFT_DD_REC_FLOOR,
+    DEFAULT_SOFT_DD_REC_MA,
+    DEFAULT_SOFT_DD_WARN_PCT,
     DEFAULT_TARGET_HOLDINGS,
     DEFAULT_TRANCHE_STEP_DAYS,
     DEFAULT_WARN_EXPOSURE_MULT,
@@ -112,6 +125,13 @@ class BacktestConfig:
     min_mcap_yi: float = DEFAULT_MIN_MCAP_YI          # 可选硬性总市值底线（亿元；0=不限，可设 30/50）
     equity_budget_scale: float = DEFAULT_EQUITY_BUDGET_SCALE  # 权益预算比例（1.0=进取满攻，0.85=稳健均衡）
     enable_rescue_l3: bool = True                     # 二八分化期启用 L3 红利质量趋势救生艇
+    enable_soft_dd_brake: bool = DEFAULT_ENABLE_SOFT_DD_BRAKE   # Champion V5-P10+：连续净值软回撤刹车（零未来函数）
+    soft_dd_warn_pct: float = DEFAULT_SOFT_DD_WARN_PCT          # 相对控制峰回撤超 6.5% 起线性降档
+    soft_dd_hard_pct: float = DEFAULT_SOFT_DD_HARD_PCT          # 回撤达 12.5% 降至防御底仓下限
+    soft_dd_floor_mult: float = DEFAULT_SOFT_DD_FLOOR_MULT      # 软刹车最深仓位乘数 (15%)
+    soft_dd_peak_window: int = DEFAULT_SOFT_DD_PEAK_WINDOW      # 90 交易日滚动峰（0 = 历史最高峰）
+    soft_dd_rec_ma: int = DEFAULT_SOFT_DD_REC_MA                # 净值站上自身 MA10×1.003 快速解除压制
+    soft_dd_rec_floor: float = DEFAULT_SOFT_DD_REC_FLOOR        # 趋势恢复后的最低恢复仓位档位 (80%)
     tranche_exp_change_tol: float = 0.05
     tranche_trim_tol: float = 0.015
     tranche_add_tol: float = 0.015
@@ -1111,6 +1131,16 @@ class AShareBacktestEngine:
         tranches: list[dict[str, float]] = [{} for _ in range(n_tranches)]
         tranche_counter = 0
         prev_target_exp = -1.0
+        soft_dd_cfg = SoftDrawdownBrakeConfig(
+            enabled=bool(cfg.enable_soft_dd_brake),
+            warn_pct=float(cfg.soft_dd_warn_pct),
+            hard_pct=float(cfg.soft_dd_hard_pct),
+            floor_mult=float(cfg.soft_dd_floor_mult),
+            peak_window=int(cfg.soft_dd_peak_window),
+            rec_ma=int(cfg.soft_dd_rec_ma),
+            rec_floor=float(cfg.soft_dd_rec_floor),
+        )
+        equity_hist: list[float] = []
 
         nav_records: list[dict] = []
         trades: list[dict] = []
@@ -1296,15 +1326,19 @@ class AShareBacktestEngine:
                 if price > pos.highest_price:
                     pos.highest_price = price
             equity = cash + mv
+            equity_hist.append(equity)
+            cur_exp = mv / equity if equity > 0 else 0.0
             reg_label = reg_labels_arr[day_idx]
             style_mode = reg_style_arr[day_idx]
-            target_exp = float(reg_exp_arr[day_idx])
+            base_exp = float(reg_exp_arr[day_idx])
+            dd_step = compute_soft_dd_brake(equity_hist, soft_dd_cfg)
+            target_exp = float(np.clip(base_exp * dd_step.exposure_mult, 0.0, 0.98))
             min_mq = float(reg_mcap_q_arr[day_idx])
 
             nav_records.append({
                 "date": dt_str, "equity": round(equity, 2), "cash": round(cash, 2), "market_value": round(mv, 2),
-                "exposure": round(mv / equity, 4) if equity > 0 else 0.0, "positions": len(positions),
-                "regime": reg_label, "style_mode": style_mode, "fuse": "NORMAL",
+                "exposure": round(cur_exp, 4), "positions": len(positions),
+                "regime": reg_label, "style_mode": style_mode, "fuse": dd_step.status,
             })
             regime_hist.append({
                 "date": dt_str, "regime": reg_label, "target_exposure": target_exp,
@@ -1315,6 +1349,7 @@ class AShareBacktestEngine:
             if day_idx < len(sim_dates) - 1:
                 is_tranche_day = (day_idx == 0) or (day_idx % step_days == 0)
                 exp_changed = (prev_target_exp >= 0.0) and (abs(target_exp - prev_target_exp) > cfg.tranche_exp_change_tol)
+                need_delever = cur_exp > target_exp + cfg.tranche_exp_change_tol
 
                 if is_tranche_day:
                     s_row = scores_np[day_idx]
@@ -1398,7 +1433,7 @@ class AShareBacktestEngine:
                         tranches[slot] = _select_for_tranche(set(tranches[slot].keys()))
                         tranche_counter += 1
 
-                if is_tranche_day or exp_changed:
+                if is_tranche_day or exp_changed or need_delever:
                     agg: dict[str, float] = {}
                     active_k = sum(1 for tr in tranches if tr)
                     if active_k > 0 and target_exp > 1e-6:
@@ -1414,6 +1449,16 @@ class AShareBacktestEngine:
                     else:
                         target_weights = {}
 
+                    # Tighten trim tolerance during macro/brake deleveraging so a 35-40 stock portfolio
+                    # actually reaches target_exp instead of hanging at ~48% due to per-stock 1.5% tolerance!
+                    eff_trim_tol = 0.002 if need_delever else cfg.tranche_trim_tol
+                    eff_add_tol = 0.008 if (target_exp > cur_exp + 0.08) else cfg.tranche_add_tol
+                    trim_tag = (
+                        "净值软刹车减仓"
+                        if dd_step.status in ("BRAKE_SOFT", "BRAKE_HARD")
+                        else ("大盘防守降仓" if need_delever else "错峰减仓")
+                    )
+
                     for code, pos in positions.items():
                         if code in pending_sells:
                             continue
@@ -1424,10 +1469,10 @@ class AShareBacktestEngine:
                         if tw <= 1e-6:
                             rsn = "大盘系统熊市清仓" if target_exp <= 1e-6 else "4批错峰到期调出"
                             pending_sells[code] = (pos.total_shares, rsn)
-                        elif cur_w - tw > cfg.tranche_trim_tol:
+                        elif cur_w - tw > eff_trim_tol:
                             ts = round_buy_lots(int(((cur_w - tw) * equity) / max(px, 0.01)))
                             if ts >= LOT_SIZE:
-                                pending_sells[code] = (ts, f"错峰减仓至{tw:.1%}")
+                                pending_sells[code] = (ts, f"{trim_tag}至{tw:.1%}")
 
                     for code, tw in target_weights.items():
                         if code in pending_sells:
@@ -1436,7 +1481,7 @@ class AShareBacktestEngine:
                         px_v = close_np[day_idx, code_to_col[code]]
                         px = float(px_v) if np.isfinite(px_v) else 0.0
                         cur_w = (pos.total_shares * px) / max(equity, 1.0) if (pos and px > 0) else 0.0
-                        if (pos is None and tw > 0.005) or (tw - cur_w > cfg.tranche_add_tol):
+                        if (pos is None and tw > 0.005) or (tw - cur_w > eff_add_tol):
                             tag = "L3大盘救生艇买入" if style_mode == "LARGE_CAP_RESCUE" else "V5错峰轮动买入"
                             pending_buys[code] = (tw, f"{tag}({tw:.1%})")
                     prev_target_exp = target_exp
@@ -1466,6 +1511,11 @@ class AShareBacktestEngine:
         metrics["inv_vol_beta"] = float(eff_beta)
         metrics["min_mcap_yi"] = float(cfg.min_mcap_yi)
         metrics["equity_budget_scale"] = float(cfg.equity_budget_scale)
+        metrics["enable_soft_dd_brake"] = bool(cfg.enable_soft_dd_brake)
+        metrics["soft_dd_warn_pct"] = float(cfg.soft_dd_warn_pct)
+        metrics["soft_dd_hard_pct"] = float(cfg.soft_dd_hard_pct)
+        metrics["soft_dd_floor_mult"] = float(cfg.soft_dd_floor_mult)
+        metrics["soft_dd_peak_window"] = int(cfg.soft_dd_peak_window)
         metrics["cash_yield_rate"] = float(cfg.cash_yield_rate)
         metrics["total_cash_interest"] = round(float(total_cash_interest), 2)
 

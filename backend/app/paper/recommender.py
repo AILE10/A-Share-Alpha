@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 from app.api.ws_manager import ws_manager
+from app.broker.drawdown_fuse import SoftDrawdownBrakeConfig, compute_soft_dd_brake
 from app.core.calendar import count_open_days_between, today_cn
 from app.core.constants import (
     ALL_FACTOR_NAMES,
@@ -37,7 +38,7 @@ from app.core.constants import (
 )
 from app.core.logging import get_logger
 from app.db.duckdb_client import DuckDBClient, get_duckdb
-from app.db.models import PaperAccount, PaperOrder, PaperPosition, SignalRecommendation, TrancheState
+from app.db.models import PaperAccount, PaperNavDaily, PaperOrder, PaperPosition, SignalRecommendation, TrancheState
 from app.db.sqlite_client import SQLiteDatabase, get_sqlite_db
 from app.factors.service import FactorEngine, to_jsonable
 from app.factors.v5_features import build_v5_features
@@ -273,12 +274,19 @@ class RecommendationEngine:
                 )
                 latest_df["score"] = score_series.to_numpy()
 
-        # Current holdings, account equity & live drawdown fuse state
+        # Current holdings, account equity, NAV curve & live drawdown fuse state
         with self.sqlite.session_scope() as session:
             acct_row = session.get(PaperAccount, account_id)
             acct_equity = float(acct_row.total_equity) if acct_row is not None else 0.0
             acct_fuse = str(acct_row.fuse_status) if acct_row is not None else "NORMAL"
+            fuse_reset_s = str(acct_row.fuse_reset_date or "") if acct_row is not None else ""
             pos_rows = session.query(PaperPosition).filter(PaperPosition.account_id == account_id).all()
+            nav_q = session.query(PaperNavDaily.total_equity).filter(PaperNavDaily.account_id == account_id)
+            if fuse_reset_s:
+                nav_q = nav_q.filter(PaperNavDaily.trade_date >= pd.to_datetime(fuse_reset_s).date())
+            nav_hist_equities = [float(r[0]) for r in nav_q.order_by(PaperNavDaily.trade_date.asc()).all() if r[0] and r[0] > 0]
+            if acct_equity > 0:
+                nav_hist_equities.append(acct_equity)
         held_map = {p.ts_code: p for p in pos_rows if p.total_shares > 0}
         held_set = set(held_map.keys())
 
@@ -343,12 +351,25 @@ class RecommendationEngine:
         base_cfg = portfolio_config or PortfolioConfig(buffer_rank=dyn_cfg.buffer_rank if use_dynamic_holding else 25)
         target_exp = float(regime_info["target_exposure"])
         eff_max_single = float(base_cfg.max_single_weight)
-        # Align recommended exposure & single-stock cap with active RiskMiddleware drawdown fuse!
+
+        # Champion V5-P10+ Soft Drawdown Brake (100% parity with AShareBacktestEngine._run_tranche!)
+        soft_dd_step = compute_soft_dd_brake(nav_hist_equities, SoftDrawdownBrakeConfig()) if is_v5 else None
+        if soft_dd_step is not None:
+            regime_info["soft_dd_status"] = soft_dd_step.status
+            regime_info["soft_dd_mult"] = soft_dd_step.exposure_mult
+
+        # Align recommended exposure & single-stock cap with RiskMiddleware fuse + Soft Drawdown Brake
         if acct_fuse == "HALTED":
             target_exp = 0.0
-        elif acct_fuse == "WARNING":
-            target_exp = round(target_exp * DEFAULT_WARN_EXPOSURE_MULT, 4)
-            eff_max_single = round(eff_max_single * DEFAULT_WARN_EXPOSURE_MULT, 4)
+        else:
+            eff_mult = 1.0
+            if soft_dd_step is not None and soft_dd_step.exposure_mult < 1.0:
+                eff_mult = min(eff_mult, float(soft_dd_step.exposure_mult))
+            if acct_fuse == "WARNING":
+                eff_mult = min(eff_mult, float(DEFAULT_WARN_EXPOSURE_MULT))
+                eff_max_single = round(eff_max_single * DEFAULT_WARN_EXPOSURE_MULT, 4)
+            target_exp = round(float(np.clip(target_exp * eff_mult, 0.0, 0.98)), 4)
+        regime_info["target_exposure"] = target_exp
 
         regime_label = str(regime_info["regime"])
         eff_holdings = base_cfg.target_holdings

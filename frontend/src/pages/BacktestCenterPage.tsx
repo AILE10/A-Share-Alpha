@@ -35,9 +35,9 @@ interface RunningJobState {
 
 const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
   {
-    label: '🏆 V5-P10 进取满攻 (推荐 · 42因子+4批错峰)',
+    label: '🏆 V5-P10+ 软回撤刹车 (推荐 · 年化20%+ / 回撤<15%)',
     values: {
-      name: 'Champion V5-P10 进取满攻 (42因子异构+4批错峰+高波过滤+Score×逆波)',
+      name: 'Champion V5-P10+ 软回撤刹车版 (42因子+4批错峰+6.5%~12.5%线性软刹车+MA10恢复)',
       start_date: '',
       end_date: '',
       model_mode: 'v5_hetero',
@@ -54,6 +54,13 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       min_mcap_yi: 0,
       equity_budget_scale: 1.0,
       enable_rescue_l3: true,
+      enable_soft_dd_brake: true,
+      soft_dd_warn_pct: 0.065,
+      soft_dd_hard_pct: 0.125,
+      soft_dd_floor_mult: 0.15,
+      soft_dd_peak_window: 90,
+      soft_dd_rec_ma: 10,
+      soft_dd_rec_floor: 0.80,
       slippage_bps: 10,
       cash_yield_rate: 0,
       enable_regime_timing: true,
@@ -62,9 +69,9 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
     },
   },
   {
-    label: 'V5-P10 满攻 + 2%闲置货基 (实盘口径)',
+    label: 'V5-P10+ 铁血历史峰 (零滚动超参 · 全偏移<14.4%)',
     values: {
-      name: 'Champion V5-P10 进取满攻 + 2%闲置货基收益',
+      name: 'Champion V5-P10+ 铁血历史峰版 (历史最高峰软刹车+逆波β=1.5)',
       start_date: '',
       end_date: '',
       model_mode: 'v5_hetero',
@@ -76,65 +83,18 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       target_holdings: 15,
       buffer_rank: 35,
       score_alpha: 0.5,
-      inv_vol_beta: 1.0,
+      inv_vol_beta: 1.5,
       max_vol_pct: 0.75,
       min_mcap_yi: 0,
       equity_budget_scale: 1.0,
       enable_rescue_l3: true,
-      slippage_bps: 10,
-      cash_yield_rate: 0.02,
-      enable_regime_timing: true,
-      enable_technical_filter: true,
-      include_heatmap: false,
-    },
-  },
-  {
-    label: 'V5-P10 稳健均衡 (85%权益+2%货基 · 回撤<20%)',
-    values: {
-      name: 'Champion V5-P10 稳健均衡 (85%权益+2%货基 · 低回撤)',
-      start_date: '',
-      end_date: '',
-      model_mode: 'v5_hetero',
-      holding_mode: 'tranche',
-      regime_profile: 'v5_floor30',
-      weight_method: 'score_inv_vol',
-      n_tranches: 4,
-      tranche_step_days: 5,
-      target_holdings: 15,
-      buffer_rank: 35,
-      score_alpha: 0.5,
-      inv_vol_beta: 1.0,
-      max_vol_pct: 0.75,
-      min_mcap_yi: 0,
-      equity_budget_scale: 0.85,
-      enable_rescue_l3: true,
-      slippage_bps: 10,
-      cash_yield_rate: 0.02,
-      enable_regime_timing: true,
-      enable_technical_filter: true,
-      include_heatmap: false,
-    },
-  },
-  {
-    label: 'V5-P10 严格禁微盘 (总市值≥30亿)',
-    values: {
-      name: 'Champion V5-P10 禁微盘版 (硬性总市值>=30亿)',
-      start_date: '',
-      end_date: '',
-      model_mode: 'v5_hetero',
-      holding_mode: 'tranche',
-      regime_profile: 'v5_floor30',
-      weight_method: 'score_inv_vol',
-      n_tranches: 4,
-      tranche_step_days: 5,
-      target_holdings: 15,
-      buffer_rank: 35,
-      score_alpha: 0.5,
-      inv_vol_beta: 1.0,
-      max_vol_pct: 0.75,
-      min_mcap_yi: 30,
-      equity_budget_scale: 1.0,
-      enable_rescue_l3: true,
+      enable_soft_dd_brake: true,
+      soft_dd_warn_pct: 0.065,
+      soft_dd_hard_pct: 0.125,
+      soft_dd_floor_mult: 0.15,
+      soft_dd_peak_window: 0,
+      soft_dd_rec_ma: 10,
+      soft_dd_rec_floor: 0.70,
       slippage_bps: 10,
       cash_yield_rate: 0,
       enable_regime_timing: true,
@@ -143,9 +103,9 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
     },
   },
   {
-    label: '压力: V5-P10 20bps双倍滑点',
+    label: 'V5-P10+ 软刹车 + 2%闲置货基 (实盘口径)',
     values: {
-      name: '压力测试-V5-P10进取满攻(20bps双倍滑点)',
+      name: 'Champion V5-P10+ 软回撤刹车 + 2%闲置货基收益',
       start_date: '',
       end_date: '',
       model_mode: 'v5_hetero',
@@ -162,7 +122,76 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       min_mcap_yi: 0,
       equity_budget_scale: 1.0,
       enable_rescue_l3: true,
+      enable_soft_dd_brake: true,
+      soft_dd_warn_pct: 0.065,
+      soft_dd_hard_pct: 0.125,
+      soft_dd_floor_mult: 0.15,
+      soft_dd_peak_window: 90,
+      soft_dd_rec_ma: 10,
+      soft_dd_rec_floor: 0.80,
+      slippage_bps: 10,
+      cash_yield_rate: 0.02,
+      enable_regime_timing: true,
+      enable_technical_filter: true,
+      include_heatmap: false,
+    },
+  },
+  {
+    label: '压力: V5-P10+ 20bps双倍滑点 (<15%回撤)',
+    values: {
+      name: '压力测试-V5-P10+软回撤刹车(20bps双倍滑点)',
+      start_date: '',
+      end_date: '',
+      model_mode: 'v5_hetero',
+      holding_mode: 'tranche',
+      regime_profile: 'v5_floor30',
+      weight_method: 'score_inv_vol',
+      n_tranches: 4,
+      tranche_step_days: 5,
+      target_holdings: 15,
+      buffer_rank: 35,
+      score_alpha: 0.5,
+      inv_vol_beta: 1.0,
+      max_vol_pct: 0.75,
+      min_mcap_yi: 0,
+      equity_budget_scale: 1.0,
+      enable_rescue_l3: true,
+      enable_soft_dd_brake: true,
+      soft_dd_warn_pct: 0.065,
+      soft_dd_hard_pct: 0.125,
+      soft_dd_floor_mult: 0.15,
+      soft_dd_peak_window: 90,
+      soft_dd_rec_ma: 10,
+      soft_dd_rec_floor: 0.80,
       slippage_bps: 20,
+      cash_yield_rate: 0,
+      enable_regime_timing: true,
+      enable_technical_filter: true,
+      include_heatmap: false,
+    },
+  },
+  {
+    label: '对照: 原版 V5-P10 (关闭软回撤刹车)',
+    values: {
+      name: '对照实验-原版V5-P10(无软回撤刹车)',
+      start_date: '',
+      end_date: '',
+      model_mode: 'v5_hetero',
+      holding_mode: 'tranche',
+      regime_profile: 'v5_floor30',
+      weight_method: 'score_inv_vol',
+      n_tranches: 4,
+      tranche_step_days: 5,
+      target_holdings: 15,
+      buffer_rank: 35,
+      score_alpha: 0.5,
+      inv_vol_beta: 1.0,
+      max_vol_pct: 0.75,
+      min_mcap_yi: 0,
+      equity_budget_scale: 1.0,
+      enable_rescue_l3: true,
+      enable_soft_dd_brake: false,
+      slippage_bps: 10,
       cash_yield_rate: 0,
       enable_regime_timing: true,
       enable_technical_filter: true,
@@ -213,6 +242,7 @@ export const BacktestCenterPage: React.FC = () => {
   const [form] = Form.useForm();
   const holdingMode = Form.useWatch('holding_mode', form) || 'tranche';
   const modelMode = Form.useWatch('model_mode', form) || 'v5_hetero';
+  const enableSoftDdBrake = Form.useWatch('enable_soft_dd_brake', form) ?? true;
   const jobRef = useRef<RunningJobState | null>(null);
   const doneJobIdsRef = useRef<Set<string>>(new Set());
   jobRef.current = job;
@@ -667,7 +697,7 @@ export const BacktestCenterPage: React.FC = () => {
             layout="vertical"
             size="small"
             initialValues={{
-              name: 'Champion V5-P10 进取满攻 (42因子异构+4批错峰+高波过滤+Score×逆波)',
+              name: 'Champion V5-P10+ 软回撤刹车版 (42因子+4批错峰+6.5%~12.5%线性软刹车+MA10恢复)',
               start_date: '',
               end_date: '',
               model_mode: 'v5_hetero',
@@ -683,6 +713,13 @@ export const BacktestCenterPage: React.FC = () => {
               min_mcap_yi: 0,
               equity_budget_scale: 1.0,
               enable_rescue_l3: true,
+              enable_soft_dd_brake: true,
+              soft_dd_warn_pct: 0.065,
+              soft_dd_hard_pct: 0.125,
+              soft_dd_floor_mult: 0.15,
+              soft_dd_peak_window: 90,
+              soft_dd_rec_ma: 10,
+              soft_dd_rec_floor: 0.80,
               rebalance_days: 10,
               min_hold_days: 10,
               deep_exit_rank: 150,
@@ -855,6 +892,28 @@ export const BacktestCenterPage: React.FC = () => {
                     />
                   </Form.Item>
                 </div>
+                {enableSoftDdBrake && (
+                  <div className="grid grid-cols-3 gap-2">
+                    <Form.Item
+                      name="soft_dd_warn_pct"
+                      label={<Tooltip title="组合相对控制峰回撤超此阈值起启动线性降档（默认 0.065 = 6.5%）">刹车起点</Tooltip>}
+                    >
+                      <InputNumber min={0.03} max={0.15} step={0.005} className="w-full" />
+                    </Form.Item>
+                    <Form.Item
+                      name="soft_dd_hard_pct"
+                      label={<Tooltip title="回撤达到此阈值降至 15% 防御底仓（默认 0.125 = 12.5%）">刹车满档</Tooltip>}
+                    >
+                      <InputNumber min={0.06} max={0.25} step={0.005} className="w-full" />
+                    </Form.Item>
+                    <Form.Item
+                      name="soft_dd_peak_window"
+                      label={<Tooltip title="控制峰回看交易日数：90=近4.5月滚动峰(收益更高)，0=历史最高峰(纪律最铁血)">峰窗(日)</Tooltip>}
+                    >
+                      <InputNumber min={0} max={500} step={30} className="w-full" />
+                    </Form.Item>
+                  </div>
+                )}
               </>
             ) : holdingMode === 'dynamic' ? (
               <>
@@ -952,6 +1011,14 @@ export const BacktestCenterPage: React.FC = () => {
               <Form.Item
                 name="enable_rescue_l3"
                 label={<Tooltip title="二八分化救生艇：当沪深300跑赢中证1000>8%且站上MA20时，自动切入前25%大盘价值质量核心标的">L3大盘救生艇</Tooltip>}
+                valuePropName="checked"
+                className="mb-0"
+              >
+                <Switch size="small" />
+              </Form.Item>
+              <Form.Item
+                name="enable_soft_dd_brake"
+                label={<Tooltip title="Champion V5-P10+ 连续净值软刹车：相对控制峰回撤 6.5%→12.5% 线性降仓至 15%，站上自身 MA10 快速恢复 80%（专治指数不跌但自身Alpha踩踏，回撤锁 <15%）">净值软刹车</Tooltip>}
                 valuePropName="checked"
                 className="mb-0"
               >

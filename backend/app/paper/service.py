@@ -573,7 +573,8 @@ class PaperTradingService:
             target_exp = float(bundle.regime.get("target_exposure", 0.55))
             macro_deleveraging = cur_total_exp > target_exp + 0.05
             is_v5_model = (bundle.model_type == "v5_hetero") or ("v5_hetero" in str(bundle.model_version_id))
-            eff_trim_tol = 0.01 if macro_deleveraging else (0.015 if is_v5_model else 0.06)
+            eff_trim_tol = (0.002 if is_v5_model else 0.01) if macro_deleveraging else (0.015 if is_v5_model else 0.06)
+            soft_dd_st = str(bundle.regime.get("soft_dd_status", "NORMAL"))
             for rec in [r for r in bundle.recommendations if r["action"] == "HOLD"]:
                 pos = pos_map.get(rec["ts_code"])
                 if not pos or pos["sellable_shares"] < LOT_SIZE:
@@ -585,7 +586,11 @@ class PaperTradingService:
                     px = qf["ref_price"]
                     trim_qty = min(int(pos["sellable_shares"]), round_buy_lots(int(((cur_w - tw) * total_equity) / max(px, 0.01))))
                     if trim_qty >= LOT_SIZE:
-                        tag = "大盘降仓风控减持" if macro_deleveraging else "仓位再平衡降权"
+                        tag = (
+                            "净值软刹车减仓"
+                            if soft_dd_st in ("BRAKE_SOFT", "BRAKE_HARD")
+                            else ("大盘降仓风控减持" if macro_deleveraging else "仓位再平衡降权")
+                        )
                         req = OrderRequest(
                             account_id=account_id,
                             ts_code=rec["ts_code"],
@@ -622,7 +627,11 @@ class PaperTradingService:
                 is_held = rec["ts_code"] in pos_map
                 cur_val = float(pos_map[rec["ts_code"]]["market_value"]) if is_held else 0.0
                 cur_w = cur_val / max(total_equity, 1.0)
-                add_tol_live = 0.015 if is_v5_model else 0.03
+                add_tol_live = (
+                    (0.008 if target_exp > cur_total_exp + 0.08 else 0.015)
+                    if is_v5_model
+                    else 0.03
+                )
                 if is_held and (tw - cur_w) < add_tol_live:
                     continue
                 delta_val = total_equity * tw - cur_val

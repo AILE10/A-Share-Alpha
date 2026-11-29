@@ -19,12 +19,94 @@ Guardrail guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Sequence
 
 from app.core.constants import (
     DEFAULT_DRAWDOWN_HALT_PCT,
     DEFAULT_DRAWDOWN_WARN_PCT,
+    DEFAULT_ENABLE_SOFT_DD_BRAKE,
+    DEFAULT_SOFT_DD_FLOOR_MULT,
+    DEFAULT_SOFT_DD_HARD_PCT,
+    DEFAULT_SOFT_DD_PEAK_WINDOW,
+    DEFAULT_SOFT_DD_REC_FLOOR,
+    DEFAULT_SOFT_DD_REC_MA,
+    DEFAULT_SOFT_DD_WARN_PCT,
     DEFAULT_WARN_EXPOSURE_MULT,
 )
+
+
+@dataclass
+class SoftDrawdownBrakeConfig:
+    """Strictly causal progressive drawdown throttle with fast equity-MA recovery.
+
+    Shared identically by AShareBacktestEngine._run_tranche() and live RecommendationEngine
+    so backtest and 14:40 paper trading stay 100% aligned with zero look-ahead.
+    """
+
+    enabled: bool = DEFAULT_ENABLE_SOFT_DD_BRAKE
+    warn_pct: float = DEFAULT_SOFT_DD_WARN_PCT        # 6.5%: begin linear de-risking
+    hard_pct: float = DEFAULT_SOFT_DD_HARD_PCT        # 12.5%: reach defensive floor_mult
+    floor_mult: float = DEFAULT_SOFT_DD_FLOOR_MULT    # 15% residual exposure floor (avoids total whipsaw)
+    peak_window: int = DEFAULT_SOFT_DD_PEAK_WINDOW    # 90 trading days (0 = all-time peak)
+    rec_ma: int = DEFAULT_SOFT_DD_REC_MA              # Reclaim equity MA10*1.003 -> fast trend recovery
+    rec_floor: float = DEFAULT_SOFT_DD_REC_FLOOR      # Minimum exposure multiplier once above MA10
+
+
+@dataclass
+class SoftDrawdownBrakeStep:
+    status: str                          # NORMAL / BRAKE_SOFT / BRAKE_HARD / BRAKE_RECOVERING
+    control_peak: float
+    control_drawdown: float
+    exposure_mult: float                 # [floor_mult, 1.0]
+    recovered_by_ma: bool = False
+
+
+def compute_soft_dd_brake(
+    equity_history: Sequence[float],
+    cfg: SoftDrawdownBrakeConfig | None = None,
+) -> SoftDrawdownBrakeStep:
+    """Evaluate strictly causal soft drawdown brake using ONLY equity_history up to day t close."""
+    c = cfg or SoftDrawdownBrakeConfig()
+    if not equity_history:
+        return SoftDrawdownBrakeStep("NORMAL", 0.0, 0.0, 1.0, False)
+    cur = max(float(equity_history[-1]), 1.0)
+    if (not c.enabled) or len(equity_history) < 10:
+        pk = max(float(x) for x in equity_history)
+        dd = cur / max(pk, 1.0) - 1.0
+        return SoftDrawdownBrakeStep("NORMAL", pk, dd, 1.0, False)
+
+    pk_slice = equity_history[-c.peak_window :] if c.peak_window > 0 else equity_history
+    ctrl_peak = max(max(float(x) for x in pk_slice), cur)
+    ctrl_dd = cur / max(ctrl_peak, 1.0) - 1.0
+
+    if ctrl_dd > -c.warn_pct:
+        return SoftDrawdownBrakeStep("NORMAL", ctrl_peak, ctrl_dd, 1.0, False)
+
+    span = max(float(c.hard_pct) - float(c.warn_pct), 1e-6)
+    frac = min(1.0, max(0.0, (-ctrl_dd - float(c.warn_pct)) / span))
+    mult = 1.0 - frac * (1.0 - float(c.floor_mult))
+
+    recovered_by_ma = False
+    if c.rec_ma > 0 and len(equity_history) >= c.rec_ma:
+        eq_ma = sum(float(x) for x in equity_history[-c.rec_ma :]) / float(c.rec_ma)
+        if cur > eq_ma * 1.003:
+            mult = max(mult, float(c.rec_floor))
+            recovered_by_ma = True
+
+    if recovered_by_ma:
+        status = "BRAKE_RECOVERING"
+    elif ctrl_dd <= -c.hard_pct:
+        status = "BRAKE_HARD"
+    else:
+        status = "BRAKE_SOFT"
+
+    return SoftDrawdownBrakeStep(
+        status=status,
+        control_peak=round(ctrl_peak, 2),
+        control_drawdown=round(ctrl_dd, 6),
+        exposure_mult=round(float(min(1.0, max(0.0, mult))), 6),
+        recovered_by_ma=recovered_by_ma,
+    )
 
 
 @dataclass
