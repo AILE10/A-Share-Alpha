@@ -117,6 +117,7 @@ class BacktestRunRequest(BaseModel):
     drawdown_warn_pct: float = Field(default=DEFAULT_DRAWDOWN_WARN_PCT, ge=0.05, le=0.20)
     warn_exposure_mult: float = Field(default=DEFAULT_WARN_EXPOSURE_MULT, ge=0.30, le=1.0)
     cash_yield_rate: float = Field(default=0.0, ge=0.0, le=0.05)
+    etf_parking_mode: Literal["off", "money_only", "domestic_bond_gold", "global_safe_haven"] = "off"
     include_ew_compare: bool = False
     include_heatmap: bool = False
     use_cache: bool = True
@@ -257,6 +258,7 @@ def _execute_and_persist(
         include_ew_compare=req.include_ew_compare,
         include_heatmap=req.include_heatmap,
         use_cache=req.use_cache,
+        etf_parking_mode=req.etf_parking_mode,
         progress_cb=progress_cb,
     )
 
@@ -562,6 +564,7 @@ def list_backtest_runs(limit: Annotated[int, Query(ge=1, le=200)] = 30) -> list[
                 "min_mcap_yi": cfg.get("min_mcap_yi", m.get("min_mcap_yi", DEFAULT_MIN_MCAP_YI)),
                 "equity_budget_scale": cfg.get("equity_budget_scale", m.get("equity_budget_scale", DEFAULT_EQUITY_BUDGET_SCALE)),
                 "cash_yield_rate": cfg.get("cash_yield_rate", m.get("cash_yield_rate", 0.0)),
+                "etf_parking_mode": cfg.get("etf_parking_mode", m.get("etf_parking_mode", "off")),
                 "rebalance_days": cfg.get("rebalance_days", 5),
                 "min_hold_days": cfg.get("min_hold_days", 10),
                 "stop_cooldown_days": cfg.get("stop_cooldown_days", 5),

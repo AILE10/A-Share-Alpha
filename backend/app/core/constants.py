@@ -5,7 +5,33 @@ from __future__ import annotations
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 
-BoardType = Literal["MAIN", "CHINEXT", "STAR", "BSE"]
+BoardType = Literal["MAIN", "CHINEXT", "STAR", "BSE", "ETF"]
+
+# Isolated Core & Safe-Haven ETF Universe (strictly separated from A-share stock_basic / daily_bars!)
+CORE_ETF_CATALOG: list[dict[str, object]] = [
+    # --- 7 Safe-Haven T+0 Cash-Parking ETFs ---
+    {"ts_code": "511880.SH", "name": "银华日利", "category": "MONEY", "is_t0": True, "is_safe_haven": True},
+    {"ts_code": "511010.SH", "name": "国债ETF", "category": "BOND", "is_t0": True, "is_safe_haven": True},
+    {"ts_code": "511260.SH", "name": "十年国债ETF", "category": "BOND", "is_t0": True, "is_safe_haven": True},
+    {"ts_code": "511090.SH", "name": "30年国债ETF", "category": "BOND", "is_t0": True, "is_safe_haven": True},
+    {"ts_code": "518880.SH", "name": "黄金ETF", "category": "GOLD", "is_t0": True, "is_safe_haven": True},
+    {"ts_code": "513100.SH", "name": "纳指ETF", "category": "US_EQ", "is_t0": True, "is_safe_haven": True},
+    {"ts_code": "513500.SH", "name": "标普500ETF", "category": "US_EQ", "is_t0": True, "is_safe_haven": True},
+    # --- 8 Flagship Broad / Dividend / Cross-Market Research ETFs ---
+    {"ts_code": "510300.SH", "name": "沪深300ETF", "category": "BROAD_EQ", "is_t0": False, "is_safe_haven": False},
+    {"ts_code": "510500.SH", "name": "中证500ETF", "category": "BROAD_EQ", "is_t0": False, "is_safe_haven": False},
+    {"ts_code": "512100.SH", "name": "中证1000ETF", "category": "BROAD_EQ", "is_t0": False, "is_safe_haven": False},
+    {"ts_code": "159915.SZ", "name": "创业板ETF", "category": "BROAD_EQ", "is_t0": False, "is_safe_haven": False},
+    {"ts_code": "588000.SH", "name": "科创50ETF", "category": "BROAD_EQ", "is_t0": False, "is_safe_haven": False},
+    {"ts_code": "510880.SH", "name": "红利ETF", "category": "DIV_EQ", "is_t0": False, "is_safe_haven": False},
+    {"ts_code": "512890.SH", "name": "红利低波ETF", "category": "DIV_EQ", "is_t0": False, "is_safe_haven": False},
+    {"ts_code": "513180.SH", "name": "恒生科技ETF", "category": "HK_EQ", "is_t0": True, "is_safe_haven": False},
+]
+CORE_ETF_META_MAP: dict[str, dict[str, object]] = {str(x["ts_code"]): x for x in CORE_ETF_CATALOG}
+SAFE_HAVEN_ETF_CODES: tuple[str, ...] = tuple(str(x["ts_code"]) for x in CORE_ETF_CATALOG if x["is_safe_haven"])
+MONEY_MARKET_ETF_CODES: frozenset[str] = frozenset({"511880.SH", "511990.SH", "511660.SH"})
+CROSS_BORDER_ETF_CODES: frozenset[str] = frozenset({"513100.SH", "513500.SH", "513180.SH", "159941.SZ", "159509.SZ"})
+ETF_20PCT_CODES: frozenset[str] = frozenset({"159915.SZ", "159949.SZ", "159952.SZ"})
 
 # A-Share real trading constraints & fees (post Aug-2023 stamp duty reform)
 LOT_SIZE: int = 100
@@ -170,6 +196,10 @@ def normalize_ts_code(raw_code: str) -> str:
         if code.startswith(prefix) and len(code) == 8:
             return f"{code[2:]}.{prefix}"
     digits = "".join(ch for ch in code if ch.isdigit()).zfill(6)
+    if digits.startswith("159"):
+        return f"{digits}.SZ"
+    if digits.startswith(("51", "56", "58")):
+        return f"{digits}.SH"
     if digits.startswith(("6", "9")):
         if digits.startswith("92"):
             return f"{digits}.BJ"
@@ -179,6 +209,42 @@ def normalize_ts_code(raw_code: str) -> str:
     if digits.startswith(("4", "8")):
         return f"{digits}.BJ"
     return f"{digits}.SH"
+
+
+def is_etf_code(ts_code: str) -> bool:
+    """Detect Shanghai (51/56/58xxxx.SH) or Shenzhen (159xxx.SZ) exchange-traded funds."""
+    norm = normalize_ts_code(ts_code)
+    symbol, exch = norm.split(".")
+    if exch == "SH" and symbol.startswith(("51", "56", "58")):
+        return True
+    if exch == "SZ" and symbol.startswith("159"):
+        return True
+    return False
+
+
+def is_money_etf(ts_code: str) -> bool:
+    return normalize_ts_code(ts_code) in MONEY_MARKET_ETF_CODES
+
+
+def is_cross_border_etf(ts_code: str) -> bool:
+    norm = normalize_ts_code(ts_code)
+    symbol, exch = norm.split(".")
+    return (norm in CROSS_BORDER_ETF_CODES) or (exch == "SH" and symbol.startswith("513"))
+
+
+def is_safe_haven_etf(ts_code: str) -> bool:
+    return normalize_ts_code(ts_code) in SAFE_HAVEN_ETF_CODES
+
+
+def is_t0_etf(ts_code: str) -> bool:
+    """Money (511), bond (511), commodity/gold (518), and cross-border (513) ETFs settle T+0 on SSE/SZSE."""
+    norm = normalize_ts_code(ts_code)
+    if norm in CORE_ETF_META_MAP:
+        return bool(CORE_ETF_META_MAP[norm]["is_t0"])
+    if not is_etf_code(norm):
+        return False
+    symbol, exch = norm.split(".")
+    return exch == "SH" and symbol.startswith(("511", "513", "518"))
 
 
 def ts_code_to_symbol(ts_code: str) -> str:
@@ -199,6 +265,8 @@ def ts_code_to_ak_prefix(ts_code: str) -> str:
 
 def detect_board(ts_code: str) -> BoardType:
     norm = normalize_ts_code(ts_code)
+    if is_etf_code(norm):
+        return "ETF"
     symbol, exch = norm.split(".")
     if exch == "BJ" or symbol.startswith(("4", "8", "92")):
         return "BSE"
@@ -210,8 +278,14 @@ def detect_board(ts_code: str) -> BoardType:
 
 
 def get_price_limit_pct(ts_code: str, is_st: bool = False) -> float:
-    """Return A-share daily price limit ratio according to board & ST status."""
-    board = detect_board(ts_code)
+    """Return A-share daily price limit ratio according to board/ETF type & ST status."""
+    norm = normalize_ts_code(ts_code)
+    board = detect_board(norm)
+    if board == "ETF":
+        symbol = norm.split(".")[0]
+        if symbol.startswith(("588", "589")) or norm in ETF_20PCT_CODES:
+            return 0.20
+        return 0.10
     if board == "BSE":
         return 0.30
     if board in ("CHINEXT", "STAR"):
@@ -219,17 +293,19 @@ def get_price_limit_pct(ts_code: str, is_st: bool = False) -> float:
     return 0.05 if is_st else 0.10
 
 
-def round_price(value: float) -> float:
-    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+def round_price(value: float, is_etf: bool = False) -> float:
+    tick = Decimal("0.001") if is_etf else Decimal("0.01")
+    return float(Decimal(str(value)).quantize(tick, rounding=ROUND_HALF_UP))
 
 
 def calc_limit_prices(pre_close: float, ts_code: str, is_st: bool = False) -> tuple[float, float]:
-    """Calculate exact exchange rounded limit-up and limit-down prices."""
+    """Calculate exact exchange rounded limit-up and limit-down prices (0.001 tick for ETFs, 0.01 for stocks)."""
     if pre_close is None or pre_close <= 0:
         return (0.0, 0.0)
+    etf = is_etf_code(ts_code)
     pct = Decimal(str(get_price_limit_pct(ts_code, is_st=is_st)))
     base = Decimal(str(round(float(pre_close), 4)))
-    cent = Decimal("0.01")
-    up = (base * (Decimal(1) + pct)).quantize(cent, rounding=ROUND_HALF_UP)
-    down = (base * (Decimal(1) - pct)).quantize(cent, rounding=ROUND_HALF_UP)
+    tick = Decimal("0.001") if etf else Decimal("0.01")
+    up = (base * (Decimal(1) + pct)).quantize(tick, rounding=ROUND_HALF_UP)
+    down = (base * (Decimal(1) - pct)).quantize(tick, rounding=ROUND_HALF_UP)
     return (float(up), float(down))

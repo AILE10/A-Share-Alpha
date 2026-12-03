@@ -171,6 +171,36 @@ CREATE TABLE IF NOT EXISTS corporate_actions (
     source VARCHAR DEFAULT 'tencent',
     PRIMARY KEY (ts_code, ex_date)
 );
+
+-- Isolated ETF Data Layer (strictly separated from A-share stock_basic & daily_bars!)
+CREATE TABLE IF NOT EXISTS etf_basic (
+    ts_code VARCHAR PRIMARY KEY,
+    symbol VARCHAR NOT NULL,
+    name VARCHAR NOT NULL,
+    exchange VARCHAR NOT NULL,
+    category VARCHAR NOT NULL DEFAULT 'BROAD_EQ',
+    is_t0 BOOLEAN DEFAULT FALSE,
+    is_safe_haven BOOLEAN DEFAULT FALSE,
+    list_date DATE,
+    updated_at TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS etf_daily_bars (
+    ts_code VARCHAR NOT NULL,
+    trade_date DATE NOT NULL,
+    open DOUBLE,
+    high DOUBLE,
+    low DOUBLE,
+    close DOUBLE,
+    pre_close DOUBLE,
+    hfq_open DOUBLE,
+    hfq_close DOUBLE,
+    volume DOUBLE,
+    amount DOUBLE,
+    pct_chg DOUBLE,
+    source VARCHAR DEFAULT 'tencent',
+    PRIMARY KEY (ts_code, trade_date)
+);
 """
 
 

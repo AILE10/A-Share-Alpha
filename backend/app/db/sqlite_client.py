@@ -64,6 +64,8 @@ class SQLiteDatabase:
             ("paper_positions", "locked_date", "VARCHAR(16) DEFAULT ''"),
             ("paper_positions", "last_ca_date", "VARCHAR(16) DEFAULT ''"),
             ("paper_orders", "external_order_id", "VARCHAR(64) DEFAULT ''"),
+            ("tranche_states", "etf_parking_mode", "VARCHAR(32) DEFAULT 'off'"),
+            ("tranche_states", "etf_last_rotate_date", "VARCHAR(16) DEFAULT ''"),
         ]
         idx_specs = [
             "CREATE INDEX IF NOT EXISTS ix_paper_orders_acct_created ON paper_orders (account_id, created_at)",

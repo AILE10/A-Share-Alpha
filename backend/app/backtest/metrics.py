@@ -66,8 +66,10 @@ def compute_backtest_metrics(
     ann_vol = float(daily_ret.std(ddof=1) * np.sqrt(252.0)) if n_days > 1 else 0.0
     sharpe = float((ann_return - rf_annual) / ann_vol) if ann_vol > 1e-12 else 0.0
 
-    down_ret = daily_ret[daily_ret < 0]
-    down_vol = float(np.sqrt((down_ret ** 2).mean()) * np.sqrt(252.0)) if len(down_ret) else 0.0
+    # True Sortino downside deviation across ALL N trading days relative to daily MAR (rf_annual / 252)
+    rf_daily = rf_annual / 252.0
+    downside_diff = np.minimum(daily_ret - rf_daily, 0.0)
+    down_vol = float(np.sqrt((downside_diff ** 2).mean()) * np.sqrt(252.0)) if n_days > 1 else 0.0
     sortino = float((ann_return - rf_annual) / down_vol) if down_vol > 1e-12 else 0.0
 
     dd_series, dd_stats = compute_drawdown_stats(norm_nav)
@@ -105,12 +107,15 @@ def compute_backtest_metrics(
     avg_equity = float(nav.mean()) if len(nav) else 1.0
     ann_turnover = float((total_turnover_notional / 2.0) / max(avg_equity, 1.0) * (252.0 / max(n_days, 1)))
 
-    # Monthly returns matrix
-    monthly = norm_nav.resample("ME").last().pct_change().dropna()
-    monthly_returns = [
-        {"month": idx.strftime("%Y-%m"), "return": round(float(val), 6)}
-        for idx, val in monthly.items()
-    ]
+    # Monthly returns matrix (preserve the very first month relative to initial NAV = 1.0!)
+    month_ends = norm_nav.resample("ME").last().dropna()
+    monthly_returns = []
+    prev_m_nav = 1.0
+    for idx, val in month_ends.items():
+        cur_m_nav = float(val)
+        m_ret = cur_m_nav / prev_m_nav - 1.0 if prev_m_nav > 1e-12 else 0.0
+        monthly_returns.append({"month": idx.strftime("%Y-%m"), "return": round(float(m_ret), 6)})
+        prev_m_nav = cur_m_nav
 
     metrics = {
         "start_date": str(pd.Timestamp(norm_nav.index[0]).date()),

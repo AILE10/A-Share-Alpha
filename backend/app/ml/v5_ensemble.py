@@ -140,39 +140,33 @@ class V5HeteroEnsembleModel:
             c_scaled = (contrib / scale[:, None]) if contrib is not None else None
             return z_p, c_scaled
 
-        total_score = np.zeros(n_rows, dtype=float)
-        total_shap = np.zeros((n_rows, n_feats), dtype=float)
-        total_w = 0.0
+        # Compute standardized prediction & additive SHAP per sub-component
+        comp_outputs: dict[str, tuple[float, np.ndarray, np.ndarray | None]] = {}
 
         # LightGBM multi-horizon components
-        for _, (weight, boosters) in self.lgb_components.items():
+        for cname, (weight, boosters) in self.lgb_components.items():
             if not boosters or weight <= 0:
                 continue
             comp_z = np.zeros(n_rows, dtype=float)
-            comp_sh = np.zeros((n_rows, n_feats), dtype=float)
+            comp_sh = np.zeros((n_rows, n_feats), dtype=float) if need_shap else None
             for b in boosters:
                 raw_p = np.asarray(b.predict(X), dtype=float)
                 raw_c = np.asarray(b.predict(X, pred_contrib=True), dtype=float)[:, :n_feats] if need_shap else None
                 zp, cs = _norm_with_contrib(raw_p, raw_c)
                 comp_z += zp / len(boosters)
-                if need_shap and cs is not None:
+                if need_shap and comp_sh is not None and cs is not None:
                     comp_sh += cs / len(boosters)
-            # Re-standardize component prediction across cross-section to match OOS ensemble blend
             cz, csh = _norm_with_contrib(comp_z, comp_sh if need_shap else None)
-            total_score += weight * cz
-            if need_shap and csh is not None:
-                total_shap += weight * csh
-            total_w += weight
+            comp_outputs[cname] = (float(weight), cz, csh)
 
         # Linear Ridge components (exact additive linear SHAP: (X - X_mean_by_group) * coef / sd)
-        for _, (weight, reg) in self.ridge_components.items():
+        for cname, (weight, reg) in self.ridge_components.items():
             if weight <= 0:
                 continue
             raw_p = np.asarray(reg.predict(X), dtype=float)
             raw_c = None
             if need_shap:
                 coef = np.asarray(reg.coef_, dtype=float).ravel()
-                # Subtract per-date cross-sectional feature mean so linear SHAP sums exactly to (p - p_mean)
                 x_centered = X.astype(np.float64, copy=True)
                 for u_i in range(len(uniq)):
                     m_u = inv == u_i
@@ -180,10 +174,59 @@ class V5HeteroEnsembleModel:
                         x_centered[m_u] -= x_centered[m_u].mean(axis=0, keepdims=True)
                 raw_c = x_centered * coef[None, :]
             rz, rsh = _norm_with_contrib(raw_p, raw_c)
-            total_score += weight * rz
-            if need_shap and rsh is not None:
-                total_shap += weight * rsh
-            total_w += weight
+            comp_outputs[cname] = (float(weight), rz, rsh)
+
+        # Hierarchical 3-pillar blend matching OOS V5HeteroScorer 100% identically:
+        #   Pillar 1 (LGB Fast):  z(w10*z(LGB10) + w20*z(LGB20)) with pillar weight (w10 + w20)
+        #   Pillar 2 (LGB Slow):  z(LGB40)                       with pillar weight w40
+        #   Pillar 3 (Ridge):     z(wr20*z(R20) + wr40*z(R40))   with pillar weight (wr20 + wr40)
+        # Any custom/non-standard component names fall back cleanly as standalone pillars.
+        pillar_groups = (
+            ("LGB42_10d", "LGB42_20d"),
+            ("LGB42_40d",),
+            ("Ridge42_20d", "Ridge42_40d"),
+        )
+        used_names: set[str] = set()
+        total_score = np.zeros(n_rows, dtype=float)
+        total_shap = np.zeros((n_rows, n_feats), dtype=float)
+        total_w = 0.0
+
+        def _add_pillar(member_names: tuple[str, ...]) -> None:
+            nonlocal total_w
+            present = [m for m in member_names if m in comp_outputs]
+            if not present:
+                return
+            for m in present:
+                used_names.add(m)
+            if len(present) == 1:
+                pw, pz, psh = comp_outputs[present[0]]
+                total_score[:] += pw * pz
+                if need_shap and psh is not None:
+                    total_shap[:] += pw * psh
+                total_w += pw
+                return
+            pw_sum = sum(comp_outputs[m][0] for m in present)
+            if pw_sum <= 1e-12:
+                return
+            mix_p = np.zeros(n_rows, dtype=float)
+            mix_sh = np.zeros((n_rows, n_feats), dtype=float) if need_shap else None
+            for m in present:
+                mw, mz, msh = comp_outputs[m]
+                frac = mw / pw_sum
+                mix_p += frac * mz
+                if need_shap and mix_sh is not None and msh is not None:
+                    mix_sh += frac * msh
+            pz, psh = _norm_with_contrib(mix_p, mix_sh if need_shap else None)
+            total_score[:] += pw_sum * pz
+            if need_shap and psh is not None:
+                total_shap[:] += pw_sum * psh
+            total_w += pw_sum
+
+        for grp in pillar_groups:
+            _add_pillar(grp)
+        for cname in list(comp_outputs.keys()):
+            if cname not in used_names:
+                _add_pillar((cname,))
 
         if total_w > 1e-12:
             total_score /= total_w
@@ -382,6 +425,9 @@ class V5HeteroScorer:
                 te_end = min(len(warm_dates), pos + test_window)
                 te_dates = warm_dates[pos:te_end]
                 tr_end_excl = pos - total_gap
+                if tr_end_excl <= 0:
+                    pos += test_window
+                    continue
                 tr_start = max(0, tr_end_excl - train_window)
                 tr_dates = warm_dates[tr_start:tr_end_excl]
                 if len(tr_dates) < min_tr_days or len(te_dates) == 0:
@@ -599,17 +645,34 @@ class V5HeteroScorer:
             elif not primary_folds and f_list:
                 primary_folds = f_list
 
-        # Strictly causal heterogeneous blend matching verified V5_ENS42_Fast:
-        # 0.60 * z(0.5*z(LGB10) + 0.5*z(LGB20)) + 0.20 * z(LGB40) + 0.20 * z(0.5*z(Ridge20) + 0.5*z(Ridge40))
-        lgb_fast = _zscore_wide(0.5 * _zscore_wide(comp_scores["LGB42_10d"]) + 0.5 * _zscore_wide(comp_scores["LGB42_20d"]))
-        ridge_blend = _zscore_wide(0.5 * _zscore_wide(comp_scores["Ridge42_20d"]) + 0.5 * _zscore_wide(comp_scores["Ridge42_40d"]))
+        # Strictly causal 3-pillar heterogeneous blend honoring cfg.w_* (100% identical to V5HeteroEnsembleModel live!)
+        # NOTE: Never shadow integer window `w_fast` (used below for cached_prod train_range slicing)!
+        wt_fast = float(cfg.w_lgb10) + float(cfg.w_lgb20)
+        wt_slow = float(cfg.w_lgb40)
+        wt_ridge = float(cfg.w_ridge20) + float(cfg.w_ridge40)
+        lgb_fast = (
+            _zscore_wide(
+                (float(cfg.w_lgb10) / wt_fast) * _zscore_wide(comp_scores["LGB42_10d"])
+                + (float(cfg.w_lgb20) / wt_fast) * _zscore_wide(comp_scores["LGB42_20d"])
+            )
+            if wt_fast > 1e-12
+            else pd.DataFrame(np.nan, index=dates, columns=codes)
+        )
+        ridge_blend = (
+            _zscore_wide(
+                (float(cfg.w_ridge20) / wt_ridge) * _zscore_wide(comp_scores["Ridge42_20d"])
+                + (float(cfg.w_ridge40) / wt_ridge) * _zscore_wide(comp_scores["Ridge42_40d"])
+            )
+            if wt_ridge > 1e-12
+            else pd.DataFrame(np.nan, index=dates, columns=codes)
+        )
         lgb_slow = _zscore_wide(comp_scores["LGB42_40d"])
 
         # Combine causally across available components per row (early OOS rows before 40d W756 warms up smoothly use available pillars!)
         parts = [
-            (0.60, lgb_fast.to_numpy(dtype=np.float64)),
-            (0.20, lgb_slow.to_numpy(dtype=np.float64)),
-            (0.20, ridge_blend.to_numpy(dtype=np.float64)),
+            (wt_fast, lgb_fast.to_numpy(dtype=np.float64)),
+            (wt_slow, lgb_slow.to_numpy(dtype=np.float64)),
+            (wt_ridge, ridge_blend.to_numpy(dtype=np.float64)),
         ]
         num = np.zeros((n_dates, n_codes), dtype=np.float64)
         den = np.zeros((n_dates, n_codes), dtype=np.float64)
@@ -644,8 +707,15 @@ class V5HeteroScorer:
         cached_prod: V5HeteroEnsembleModel | None = None
         if fold_cache_dir is not None:
             hp = hashlib.blake2b(digest_size=16)
-            hp.update(b"v5_prod_v1|")
-            hp.update(f"{dates[0].date()}|{dates[-1].date()}|{n_dates}|{n_codes}|{cfg.prod_seeds}|{cfg.n_estimators}".encode("utf-8"))
+            hp.update(b"v5_prod_v2|")
+            hp.update(
+                (
+                    f"{dates[0].date()}|{dates[-1].date()}|{n_dates}|{n_codes}|{cfg.prod_seeds}|{cfg.n_estimators}|"
+                    f"{cfg.embargo_days}|{cfg.fast_train_window}|{cfg.ridge20_train_window}|{cfg.slow_train_window}|"
+                    f"{cfg.fast_halflife}|{cfg.slow_halflife}|{cfg.ridge_alpha}|{cfg.num_leaves}|{cfg.learning_rate}|"
+                    f"{cfg.w_lgb10}|{cfg.w_lgb20}|{cfg.w_lgb40}|{cfg.w_ridge20}|{cfg.w_ridge40}|{cfg.feature_names}"
+                ).encode("utf-8")
+            )
             hp.update(X_all[-min(60, n_dates):].tobytes())
             prod_cache_path = fold_cache_dir / f"v5_prod_{hp.hexdigest()}.pkl"
             if prod_cache_path.exists():

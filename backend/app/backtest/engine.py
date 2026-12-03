@@ -136,6 +136,7 @@ class BacktestConfig:
     tranche_trim_tol: float = 0.015
     tranche_add_tol: float = 0.015
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS
+    max_volume_participation: float = 0.05  # 单日成交量参与率硬上限 (5%，防大资金流动性失真)
     hard_stop_pct: float = 0.08
     atr_stop_mult: float = 2.5
     drawdown_warn_pct: float = DEFAULT_DRAWDOWN_WARN_PCT
@@ -496,6 +497,8 @@ class AShareBacktestEngine:
                     total_shares=pos.total_shares,
                     slippage_bps=cfg.slippage_bps,
                     price_mode=cfg.price_mode,
+                    trade_date=dt.date(),
+                    max_volume_participation=cfg.max_volume_participation,
                 )
                 if fill.filled:
                     cash += fill.net_cash_delta
@@ -573,6 +576,8 @@ class AShareBacktestEngine:
                         available_cash=cash,
                         slippage_bps=cfg.slippage_bps,
                         price_mode=cfg.price_mode,
+                        trade_date=dt.date(),
+                        max_volume_participation=cfg.max_volume_participation,
                     )
                     if fill.filled:
                         cash += fill.net_cash_delta
@@ -1223,6 +1228,7 @@ class AShareBacktestEngine:
                 fill = match_order(
                     q, side="SELL", requested_qty=sq, sellable_shares=pos.sellable_shares,
                     total_shares=pos.total_shares, slippage_bps=cfg.slippage_bps, price_mode=cfg.price_mode,
+                    trade_date=dt.date(), max_volume_participation=cfg.max_volume_participation,
                 )
                 if fill.filled:
                     cash += fill.net_cash_delta
@@ -1232,6 +1238,9 @@ class AShareBacktestEngine:
                     if pos.total_shares <= 0:
                         closed_hold_days.append(max(1, day_idx - pos.entry_day_idx))
                         del positions[code]
+                    elif fill.filled_qty < sq:
+                        # Remainder capped by daily volume participation -> roll to next trading day cleanly
+                        retry_sells[code] = (min(sq - fill.filled_qty, pos.total_shares), f"{reason}[分批]")
                     total_turnover += fill.gross_amount
                     tot_comm += fill.fees.commission
                     tot_stamp += fill.fees.stamp_duty
@@ -1281,6 +1290,7 @@ class AShareBacktestEngine:
                     fill = match_order(
                         q, side="BUY", requested_qty=rq, available_cash=cash,
                         slippage_bps=cfg.slippage_bps, price_mode=cfg.price_mode,
+                        trade_date=dt.date(), max_volume_participation=cfg.max_volume_participation,
                     )
                     if fill.filled:
                         cash += fill.net_cash_delta
@@ -1350,6 +1360,7 @@ class AShareBacktestEngine:
                 is_tranche_day = (day_idx == 0) or (day_idx % step_days == 0)
                 exp_changed = (prev_target_exp >= 0.0) and (abs(target_exp - prev_target_exp) > cfg.tranche_exp_change_tol)
                 need_delever = cur_exp > target_exp + cfg.tranche_exp_change_tol
+                need_relever = (target_exp > cur_exp + 0.08) and bool(positions)
 
                 if is_tranche_day:
                     s_row = scores_np[day_idx]
@@ -1433,7 +1444,7 @@ class AShareBacktestEngine:
                         tranches[slot] = _select_for_tranche(set(tranches[slot].keys()))
                         tranche_counter += 1
 
-                if is_tranche_day or exp_changed or need_delever:
+                if is_tranche_day or exp_changed or need_delever or need_relever:
                     agg: dict[str, float] = {}
                     active_k = sum(1 for tr in tranches if tr)
                     if active_k > 0 and target_exp > 1e-6:
@@ -1445,7 +1456,14 @@ class AShareBacktestEngine:
                         raw_w = np.array([agg[c] for c in c_list], dtype=float)
                         ind_list = [str(ind_dict.get(c, "未分类")) for c in c_list]
                         proj_w = _project_constraints(raw_w, ind_list, target_exp, cfg.max_single_weight, cfg.max_industry_weight)
-                        target_weights = {c: float(w) for c, w in zip(c_list, proj_w) if w > 1e-4}
+                        # Prioritize execution by target weight & model score descending (eliminates alphabetical SZ-first bias!)
+                        scored_w = [
+                            (c, float(w), float(scores_np[day_idx, code_to_col[c]]) if np.isfinite(scores_np[day_idx, code_to_col[c]]) else -99.0)
+                            for c, w in zip(c_list, proj_w)
+                            if w > 1e-4
+                        ]
+                        scored_w.sort(key=lambda item: (-item[1], -item[2], item[0]))
+                        target_weights = {c: w for c, w, _ in scored_w}
                     else:
                         target_weights = {}
 
@@ -1478,9 +1496,14 @@ class AShareBacktestEngine:
                         if code in pending_sells:
                             continue
                         pos = positions.get(code)
-                        px_v = close_np[day_idx, code_to_col[code]]
+                        ci = code_to_col[code]
+                        px_v = close_np[day_idx, ci]
                         px = float(px_v) if np.isfinite(px_v) else 0.0
                         cur_w = (pos.total_shares * px) / max(equity, 1.0) if (pos and px > 0) else 0.0
+                        if pos is None and cfg.max_vol_pct < 0.999:
+                            vp_now = v20_pct_np[day_idx, ci]
+                            if np.isfinite(vp_now) and vp_now > cfg.max_vol_pct:
+                                continue
                         if (pos is None and tw > 0.005) or (tw - cur_w > eff_add_tol):
                             tag = "L3大盘救生艇买入" if style_mode == "LARGE_CAP_RESCUE" else "V5错峰轮动买入"
                             pending_buys[code] = (tw, f"{tag}({tw:.1%})")

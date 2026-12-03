@@ -12,6 +12,7 @@ Enforces:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Literal
 
 from app.core.constants import (
@@ -22,6 +23,8 @@ from app.core.constants import (
     STAMP_DUTY_RATE,
     TRANSFER_FEE_RATE,
     calc_limit_prices,
+    is_etf_code,
+    is_money_etf,
     round_price,
 )
 
@@ -78,13 +81,38 @@ class FillResult:
     reject_reason: str = ""
 
 
-def compute_fees(side: Side, gross_amount: float, slippage_cost: float = 0.0) -> FeeBreakdown:
-    """Exact A-share transaction cost breakdown."""
+STAMP_DUTY_REFORM_DATE = date(2023, 8, 28)
+PRE_REFORM_STAMP_DUTY_RATE: float = 0.001  # 2023-08-28 降税前 A 股卖出印花税 0.10%
+
+
+def effective_stamp_duty_rate(trade_date: date | str | None = None) -> float:
+    """Return statutory A-share sell stamp duty rate: 0.10% before 2023-08-28, 0.05% on/after."""
+    if trade_date is None:
+        return STAMP_DUTY_RATE
+    d = trade_date if isinstance(trade_date, date) else date.fromisoformat(str(trade_date)[:10])
+    return PRE_REFORM_STAMP_DUTY_RATE if d < STAMP_DUTY_REFORM_DATE else STAMP_DUTY_RATE
+
+
+def compute_fees(
+    side: Side,
+    gross_amount: float,
+    slippage_cost: float = 0.0,
+    trade_date: date | str | None = None,
+    ts_code: str | None = None,
+) -> FeeBreakdown:
+    """Exact A-share & ETF transaction cost breakdown (stocks: statutory stamp/transfer; ETFs: stamp/transfer exempt)."""
     if gross_amount <= 0:
         return FeeBreakdown(0.0, 0.0, 0.0, 0.0)
-    commission = max(round(gross_amount * COMMISSION_RATE, 2), MIN_COMMISSION)
-    stamp_duty = round(gross_amount * STAMP_DUTY_RATE, 2) if side == "SELL" else 0.0
-    transfer_fee = round(gross_amount * TRANSFER_FEE_RATE, 2)
+    etf = bool(ts_code and is_etf_code(ts_code))
+    if etf:
+        commission = 0.0 if (ts_code and is_money_etf(ts_code)) else max(round(gross_amount * COMMISSION_RATE, 2), MIN_COMMISSION)
+        stamp_duty = 0.0
+        transfer_fee = 0.0
+    else:
+        commission = max(round(gross_amount * COMMISSION_RATE, 2), MIN_COMMISSION)
+        stamp_rate = effective_stamp_duty_rate(trade_date)
+        stamp_duty = round(gross_amount * stamp_rate, 2) if side == "SELL" else 0.0
+        transfer_fee = round(gross_amount * TRANSFER_FEE_RATE, 2)
     return FeeBreakdown(
         commission=commission,
         stamp_duty=stamp_duty,
@@ -103,7 +131,7 @@ def is_limit_up_locked(quote: BarQuote, exec_ref: float, mode: Literal["open", "
     up, _ = quote.limits()
     if up <= 0:
         return False
-    eps = 0.005
+    eps = 0.0005 if is_etf_code(quote.ts_code) else 0.005
     # One-word limit-up board (high == low == limit_up)
     if quote.high > 0 and quote.low > 0 and abs(quote.high - quote.low) < eps and quote.high >= up - eps:
         return True
@@ -123,7 +151,7 @@ def is_limit_down_locked(quote: BarQuote, exec_ref: float, mode: Literal["open",
     _, down = quote.limits()
     if down <= 0:
         return False
-    eps = 0.005
+    eps = 0.0005 if is_etf_code(quote.ts_code) else 0.005
     if quote.high > 0 and quote.low > 0 and abs(quote.high - quote.low) < eps and quote.low <= down + eps:
         return True
     if mode == "open" and quote.open <= down + eps:
@@ -145,6 +173,8 @@ def match_order(
     total_shares: int = 0,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     price_mode: Literal["open", "close", "intraday"] = "open",
+    trade_date: date | str | None = None,
+    max_volume_participation: float = 0.0,
 ) -> FillResult:
     """Simulate a single A-share order fill enforcing T+1, lots, limits, suspension & exact fees."""
     zero_fees = FeeBreakdown(0.0, 0.0, 0.0, 0.0)
@@ -172,17 +202,28 @@ def match_order(
         )
 
     up, down = quote.limits()
+    etf = is_etf_code(quote.ts_code)
 
     if side == "BUY":
         if is_limit_up_locked(quote, ref_price, mode=price_mode):
             return FillResult(
                 False, quote.ts_code, side, requested_qty, 0, ref_price, 0.0, 0.0, zero_fees, 0.0,
                 reject_code="LIMIT_UP_LOCKED",
-                reject_reason=f"{quote.ts_code} 涨停封板 ({up:.2f})，禁止买入",
+                reject_reason=f"{quote.ts_code} 涨停封板 ({up:.3f})，禁止买入" if etf else f"{quote.ts_code} 涨停封板 ({up:.2f})，禁止买入",
             )
-        slip_price = round_price(ref_price * (1.0 + slippage_bps / 10_000.0))
+        slip_price = round_price(ref_price * (1.0 + slippage_bps / 10_000.0), is_etf=etf)
         exec_price = min(slip_price, up) if up > 0 else slip_price
-        qty = round_buy_lots(requested_qty)
+        eff_req = int(requested_qty)
+        if max_volume_participation > 0.0 and quote.volume > 0:
+            vol_cap = round_buy_lots(int(quote.volume * max_volume_participation))
+            if vol_cap < LOT_SIZE:
+                return FillResult(
+                    False, quote.ts_code, side, requested_qty, 0, ref_price, exec_price, 0.0, zero_fees, 0.0,
+                    reject_code="LIQUIDITY_CAP",
+                    reject_reason=f"{quote.ts_code} 日成交量过低，超过 {max_volume_participation:.0%} 参与率上限",
+                )
+            eff_req = min(eff_req, vol_cap)
+        qty = round_buy_lots(eff_req)
         if qty < LOT_SIZE:
             return FillResult(
                 False, quote.ts_code, side, requested_qty, 0, ref_price, exec_price, 0.0, zero_fees, 0.0,
@@ -192,7 +233,7 @@ def match_order(
         # Scale down by 100-share lots if cash (including fees) is insufficient
         while qty >= LOT_SIZE:
             gross = round(qty * exec_price, 2)
-            fees = compute_fees("BUY", gross, slippage_cost=(exec_price - ref_price) * qty)
+            fees = compute_fees("BUY", gross, slippage_cost=(exec_price - ref_price) * qty, trade_date=trade_date, ts_code=quote.ts_code)
             total_out = gross + fees.total_fees
             if total_out <= available_cash + 1e-6:
                 return FillResult(
@@ -203,7 +244,7 @@ def match_order(
         return FillResult(
             False, quote.ts_code, side, requested_qty, 0, ref_price, exec_price, 0.0, zero_fees, 0.0,
             reject_code="INSUFFICIENT_CASH",
-            reject_reason=f"可用资金 {available_cash:.2f} 不足买入至少 100 股 ({exec_price:.2f})",
+            reject_reason=f"可用资金 {available_cash:.2f} 不足买入至少 100 股 ({exec_price:.3f})" if etf else f"可用资金 {available_cash:.2f} 不足买入至少 100 股 ({exec_price:.2f})",
         )
 
     # SELL branch --------------------------------------------------------------
@@ -217,15 +258,25 @@ def match_order(
         return FillResult(
             False, quote.ts_code, side, requested_qty, 0, ref_price, 0.0, 0.0, zero_fees, 0.0,
             reject_code="LIMIT_DOWN_LOCKED",
-            reject_reason=f"{quote.ts_code} 跌停封板 ({down:.2f})，无法卖出，顺延至次日重试",
+            reject_reason=f"{quote.ts_code} 跌停封板 ({down:.3f})，无法卖出，顺延至次日重试" if etf else f"{quote.ts_code} 跌停封板 ({down:.2f})，无法卖出，顺延至次日重试",
         )
 
-    slip_price = round_price(ref_price * (1.0 - slippage_bps / 10_000.0))
+    slip_price = round_price(ref_price * (1.0 - slippage_bps / 10_000.0), is_etf=etf)
     exec_price = max(slip_price, down) if down > 0 else slip_price
 
-    # Allow selling full sellable position (including odd-lots after splits), otherwise 100-share multiples
+    # Allow selling full sellable position (including odd-lots after splits), otherwise strict 100-share multiples
     qty = min(int(requested_qty), int(sellable_shares))
-    if qty < sellable_shares and qty >= LOT_SIZE:
+    if max_volume_participation > 0.0 and quote.volume > 0:
+        vol_cap = round_buy_lots(int(quote.volume * max_volume_participation))
+        if vol_cap >= LOT_SIZE and qty > vol_cap:
+            qty = vol_cap
+    if qty < sellable_shares:
+        if qty < LOT_SIZE:
+            return FillResult(
+                False, quote.ts_code, side, requested_qty, 0, ref_price, exec_price, 0.0, zero_fees, 0.0,
+                reject_code="ODD_LOT_PARTIAL_SELL",
+                reject_reason=f"A股非清仓部分卖出必须为100股整数倍（申报 {requested_qty} < 100 且小于可卖 {sellable_shares}）",
+            )
         qty = (qty // LOT_SIZE) * LOT_SIZE
     if qty <= 0:
         return FillResult(
@@ -234,7 +285,7 @@ def match_order(
         )
 
     gross = round(qty * exec_price, 2)
-    fees = compute_fees("SELL", gross, slippage_cost=(ref_price - exec_price) * qty)
+    fees = compute_fees("SELL", gross, slippage_cost=(ref_price - exec_price) * qty, trade_date=trade_date, ts_code=quote.ts_code)
     net_in = round(gross - fees.total_fees, 2)
     return FillResult(
         True, quote.ts_code, side, requested_qty, qty, ref_price, exec_price,

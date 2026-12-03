@@ -38,6 +38,7 @@ from app.factors.universe import UniverseResult
 from app.factors.v5_features import V5FeatureBundle, build_v5_features
 from app.ml.lgbm_scorer import LGBMConfig, LGBMScorer, WalkForwardMLResult
 from app.ml.v5_ensemble import V5HeteroConfig, V5HeteroScorer
+from app.strategy.etf_parking import EtfParkingConfig, EtfParkingMode, apply_etf_parking_overlay
 from app.strategy.regime import RegimeConfig, compute_market_regime, persist_market_regime
 from app.strategy.technical import TechnicalResult, compute_technical_signals
 
@@ -455,6 +456,7 @@ class AlphaStrategyService:
         include_heatmap: bool = False,
         panel: MarketPanel | None = None,
         use_cache: bool = True,
+        etf_parking_mode: EtfParkingMode = "off",
         progress_cb: ProgressCallback | None = None,
     ) -> StrategyBundle:
         l_cfg = lgbm_config or LGBMConfig(mode="v5_hetero")
@@ -665,8 +667,14 @@ class AlphaStrategyService:
         v20p_arg = v5_extras[2] if v5_extras is not None else None
 
         # Stage 3: Primary Event-Driven A-Share Backtest
+        # Guard against double-counting idle cash yield when real safe-haven ETF cash parking is enabled!
+        eff_bt_cfg = (
+            BacktestConfig(**{**b_cfg.__dict__, "cash_yield_rate": 0.0})
+            if (etf_parking_mode != "off" and float(b_cfg.cash_yield_rate) > 0.0)
+            else b_cfg
+        )
         _emit("正在执行 A 股精确撮合回测 (T+1 / 涨跌停 / 百股 / 真实费用滑点)...", 0.70)
-        bt_res = AShareBacktestEngine(b_cfg).run(
+        bt_res = AShareBacktestEngine(eff_bt_cfg).run(
             panel=f_run.panel,
             oos_scores=ml_res.oos_scores,
             eligible=f_run.universe.eligible,
@@ -678,6 +686,20 @@ class AlphaStrategyService:
             vol20_ann=v20a_arg,
             vol20_pct=v20p_arg,
         )
+
+        if etf_parking_mode != "off":
+            from app.core.constants import BENCHMARK_CSI1000, BENCHMARK_CSI300
+
+            _emit(f"正在叠加低换手避险 ETF 现金泊车模拟 ({etf_parking_mode})...", 0.76)
+            bt_res = apply_etf_parking_overlay(
+                bt=bt_res,
+                db=self.db,
+                bench_1000=f_run.panel.index_close.get(BENCHMARK_CSI1000),
+                bench_300=f_run.panel.index_close.get(BENCHMARK_CSI300),
+                cfg=EtfParkingConfig(mode=etf_parking_mode),
+            )
+        else:
+            bt_res.metrics["etf_parking_mode"] = "off"
 
         # Stage 4: Alternative Weight Comparison (Score x InvVol vs Equal Weight)
         ew_comp = None

@@ -78,8 +78,12 @@ def compute_v5_raw_extra_and_style(
 
     # --- V4 9 orthogonal factors ---
     if panel.cash_div is not None and not panel.cash_div.empty:
-        div_12m = panel.cash_div.reindex_like(hc).fillna(0.0).rolling(252, min_periods=60).sum()
-        raw_extra["div_yield_12m"] = (div_12m / panel.close.where(panel.close > 0.5)).clip(0.0, 0.25).where(active)
+        # Split-invariant trailing-12m dividend yield: scale each ex-date cash_div by prior adj_factor
+        # and divide by current HFQ close so a 10-for-10 split never creates a 2x fake dividend spike!
+        adj_mat = panel.adj.reindex_like(hc)
+        adj_prev = adj_mat.shift(1).fillna(adj_mat).fillna(1.0)
+        div_hfq_12m = (panel.cash_div.reindex_like(hc).fillna(0.0) * adj_prev).rolling(252, min_periods=60).sum()
+        raw_extra["div_yield_12m"] = (div_hfq_12m / hc.where(hc > 0.5)).clip(0.0, 0.25).where(active)
     else:
         raw_extra["div_yield_12m"] = pd.DataFrame(0.0, index=hc.index, columns=hc.columns)
 

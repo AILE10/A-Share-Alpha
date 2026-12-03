@@ -125,17 +125,31 @@ def cancel_assisted_order(order_id: str) -> dict:
 @router.post("/broker/manual-order")
 def submit_manual_order(req: ManualOrderRequest) -> dict:
     """Route a manual workbench order through RiskMiddleware -> active BrokerAdapter."""
+    from app.core.constants import is_etf_code, is_safe_haven_etf
+
     code = normalize_ts_code(req.ts_code)
     db = get_duckdb()
-    basic = db.query_df("SELECT name, sw_l1_name, is_st_latest FROM stock_basic WHERE ts_code = ?", [code])
-    name = str(basic.iloc[0]["name"]) if not basic.empty else code
-    ind = str(basic.iloc[0]["sw_l1_name"]) if not basic.empty else "未分类"
-    basic_is_st = bool(basic.iloc[0]["is_st_latest"]) if (not basic.empty and pd.notna(basic.iloc[0]["is_st_latest"])) else ("ST" in name.upper())
-    last_bar = db.query_df(
-        "SELECT open, high, low, close, pre_close, volume, is_st, is_suspended, limit_up, limit_down "
-        "FROM daily_bars WHERE ts_code = ? ORDER BY trade_date DESC LIMIT 1",
-        [code],
-    )
+    if is_etf_code(code):
+        ebasic = db.query_df("SELECT name, category FROM etf_basic WHERE ts_code = ?", [code])
+        name = str(ebasic.iloc[0]["name"]) if not ebasic.empty else code
+        ind = "避险ETF" if is_safe_haven_etf(code) else "宽基ETF"
+        basic_is_st = False
+        last_bar = db.query_df(
+            "SELECT open, high, low, close, pre_close, volume, FALSE AS is_st, (volume <= 0) AS is_suspended, "
+            "NULL AS limit_up, NULL AS limit_down "
+            "FROM etf_daily_bars WHERE ts_code = ? ORDER BY trade_date DESC LIMIT 1",
+            [code],
+        )
+    else:
+        basic = db.query_df("SELECT name, sw_l1_name, is_st_latest FROM stock_basic WHERE ts_code = ?", [code])
+        name = str(basic.iloc[0]["name"]) if not basic.empty else code
+        ind = str(basic.iloc[0]["sw_l1_name"]) if not basic.empty else "未分类"
+        basic_is_st = bool(basic.iloc[0]["is_st_latest"]) if (not basic.empty and pd.notna(basic.iloc[0]["is_st_latest"])) else ("ST" in name.upper())
+        last_bar = db.query_df(
+            "SELECT open, high, low, close, pre_close, volume, is_st, is_suspended, limit_up, limit_down "
+            "FROM daily_bars WHERE ts_code = ? ORDER BY trade_date DESC LIMIT 1",
+            [code],
+        )
 
     def _fval(row, col: str, default: float) -> float:
         v = row[col]

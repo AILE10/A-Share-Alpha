@@ -27,6 +27,7 @@ router = APIRouter(prefix="/factors", tags=["Factor Lab"])
 class ComputeFactorsRequest(BaseModel):
     horizon: int = Field(default=20, ge=1, le=40)
     include_v5: bool = True
+    all_horizons: bool = True
     start_date: date | None = None
     end_date: date | None = None
 
@@ -91,7 +92,7 @@ def get_factors_summary(
                 "dimension": meta.get("dimension", ""),
                 "ic_mean": None, "rank_ic_mean": None, "icir": None, "rank_icir": None,
                 "t_stat": None, "ic_win_rate": None, "recent_rank_ic_20d": None,
-                "ls_annual_return": None, "decay_status": "INSUFFICIENT",
+                "ls_annual_return": None, "decay_status": "NOT_COMPUTED",
                 "n_periods": 0, "data_status": data_status, "coverage_recent_60d": cov_60d,
             })
             continue
@@ -109,7 +110,7 @@ def get_factors_summary(
         win = float((ric_nov > 0).mean()) if len(ric_nov) else np.nan
         recent = grp["rank_ic"].dropna().tail(decay_window)
         rec_m = float(recent.mean()) if len(recent) else np.nan
-        if pd.isna(ric_m) or pd.isna(rec_m):
+        if pd.isna(ric_m) or pd.isna(rec_m) or len(ric_nov) < 5:
             decay = "INSUFFICIENT"
         elif np.sign(rec_m) != np.sign(ric_m) and abs(ric_m) > 0.01:
             decay = "REVERSED"
@@ -287,31 +288,50 @@ def _compute_and_persist_factors(req: ComputeFactorsRequest, emit=None) -> dict:
 
     extra_raw = None
     extra_std = None
-    extra_analysis = None
-    fwd = forward_returns(panel, req.horizon)
-    _emit(f"正在计算基础 20 因子 RankIC / ICIR 与 5 分层净值 (未来 {req.horizon} 日)...", 0.60)
-    analysis = analyze_factors(std, fwd, universe.eligible, horizon=req.horizon, status=factors.status)
-
     if req.include_v5:
-        _emit("正在构建 V5-P10 扩展 25 因子（42 因子完整库 + 风格坐标）并检验单因子 IC...", 0.72)
+        _emit("正在构建 V5-P10+ 扩展 25 因子（42 因子完整库 + 风格坐标）...", 0.56)
         v5_b = build_v5_features(panel, universe.eligible, std_base=std)
         extra_std = {k: v for k, v in v5_b.features_42.items() if k not in std}
         extra_raw = {**v5_b.raw_extra, **{k: v for k, v in v5_b.raw_style_z.items() if k in extra_std}}
-        extra_analysis = analyze_factors(extra_std, fwd, universe.eligible, horizon=req.horizon)
 
-    res = FactorRunResult(panel=panel, universe=universe, factors=factors, std=std, analysis=analysis)
-    _emit("正在落盘全量因子值、IC 序列与最新大盘状态至 DuckDB...", 0.88)
+    target_horizons = sorted({5, 10, 20, 40, int(req.horizon)}) if req.all_horizons else [int(req.horizon)]
+    all_std = {**std, **(extra_std or {})}
+    ic_parts: list[pd.DataFrame] = []
+    primary_analysis = None
+    for idx, h in enumerate(target_horizons):
+        pct = 0.60 + 0.25 * (idx / max(1, len(target_horizons)))
+        _emit(f"正在计算全库 {len(all_std)} 因子 RankIC / ICIR 与 5 分层净值 (未来 {h} 日)...", pct)
+        fwd = forward_returns(panel, h)
+        an = analyze_factors(
+            all_std,
+            fwd,
+            universe.eligible,
+            horizon=h,
+            status=factors.status,
+            compute_correlation=False,
+        )
+        if not an.ic_daily.empty:
+            ic_parts.append(an.ic_daily)
+        if h == int(req.horizon) or primary_analysis is None:
+            primary_analysis = an
+
+    if primary_analysis is not None and len(ic_parts) > 1:
+        primary_analysis.ic_daily = pd.concat(ic_parts, ignore_index=True)
+
+    res = FactorRunResult(panel=panel, universe=universe, factors=factors, std=std, analysis=primary_analysis)
+    _emit("正在落盘全量因子值、全周期 IC 序列与最新大盘状态至 DuckDB...", 0.88)
     persisted = eng.persist(
         res,
         extra_raw=extra_raw,
         extra_std=extra_std,
-        extra_analysis=extra_analysis,
+        extra_analysis=None,
     )
     if req.start_date is None and req.end_date is None:
         persist_market_regime(compute_market_regime(panel), db)
     return {
         "ok": True,
         "horizon": req.horizon,
+        "horizons": target_horizons,
         "include_v5": req.include_v5,
         "universe": res.universe.summary(),
         "persisted": persisted,
@@ -327,7 +347,8 @@ def recompute_factors(req: ComputeFactorsRequest) -> dict:
 @router.post("/compute-async")
 def recompute_factors_async(req: ComputeFactorsRequest) -> dict:
     """Non-blocking full-market V5 42-factor + V3 20-factor recomputation with live progress bar."""
-    label = f"全市场 {'V5 42因子' if req.include_v5 else '四维 20因子'} 重算与单因子检验 ({req.horizon}日)"
+    scope = "全周期(5/10/20/40日)" if req.all_horizons else f"未来{req.horizon}日"
+    label = f"全市场 {'V5 42因子' if req.include_v5 else '四维 20因子'} 重算与单因子检验 ({scope})"
     return action_task_manager.submit(
         kind="factors_compute",
         title=label,

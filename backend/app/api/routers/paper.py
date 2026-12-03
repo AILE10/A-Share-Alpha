@@ -38,6 +38,10 @@ class ResetPaperRequest(BaseModel):
     clear_audit_logs: bool = True
 
 
+class EtfParkingModeRequest(BaseModel):
+    etf_parking_mode: Literal["off", "money_only", "domestic_bond_gold", "global_safe_haven"] = "off"
+
+
 def _sample_codes() -> list[str] | None:
     """Operate across ALL stocks synced in DuckDB."""
     return None
@@ -53,6 +57,29 @@ def get_paper_account() -> dict:
 def get_paper_nav() -> list[dict]:
     paper = PaperTradingService(get_duckdb(), get_sqlite_db())
     return to_jsonable(paper.get_nav_history())
+
+
+@router.get("/paper/etf-parking")
+def get_paper_etf_parking() -> dict:
+    from app.strategy.etf_parking import ETF_PARKING_MODE_LABELS, build_live_etf_parking_snapshot
+
+    db = get_duckdb()
+    paper = PaperTradingService(db, get_sqlite_db())
+    mode = paper.get_etf_parking_mode()
+    preview_mode = mode if mode != "off" else "global_safe_haven"
+    snap = build_live_etf_parking_snapshot(db, mode=preview_mode, fetch_live_premium=True)  # type: ignore[arg-type]
+    return to_jsonable({
+        "account_id": "default_paper",
+        "etf_parking_mode": mode,
+        "mode_label": ETF_PARKING_MODE_LABELS.get(mode, mode),
+        "preview": snap,
+    })
+
+
+@router.put("/paper/etf-parking")
+def update_paper_etf_parking(req: EtfParkingModeRequest) -> dict:
+    paper = PaperTradingService(get_duckdb(), get_sqlite_db())
+    return to_jsonable(paper.set_etf_parking_mode(req.etf_parking_mode))
 
 
 @router.post("/paper/pre-market-unlock-async")

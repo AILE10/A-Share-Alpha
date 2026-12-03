@@ -63,6 +63,77 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       soft_dd_rec_floor: 0.80,
       slippage_bps: 10,
       cash_yield_rate: 0,
+      etf_parking_mode: 'off',
+      enable_regime_timing: true,
+      enable_technical_filter: true,
+      include_heatmap: false,
+    },
+  },
+  {
+    label: '🛡️ V5-P10+ 软刹车 + 纯境内国债黄金泊车 (稳健增强)',
+    values: {
+      name: 'V5-P10+ 软回撤刹车 + 纯境内国债黄金低换手泊车',
+      start_date: '',
+      end_date: '',
+      model_mode: 'v5_hetero',
+      holding_mode: 'tranche',
+      regime_profile: 'v5_floor30',
+      weight_method: 'score_inv_vol',
+      n_tranches: 4,
+      tranche_step_days: 5,
+      target_holdings: 15,
+      buffer_rank: 35,
+      score_alpha: 0.5,
+      inv_vol_beta: 1.0,
+      max_vol_pct: 0.75,
+      min_mcap_yi: 0,
+      equity_budget_scale: 1.0,
+      enable_rescue_l3: true,
+      enable_soft_dd_brake: true,
+      soft_dd_warn_pct: 0.065,
+      soft_dd_hard_pct: 0.125,
+      soft_dd_floor_mult: 0.15,
+      soft_dd_peak_window: 90,
+      soft_dd_rec_ma: 10,
+      soft_dd_rec_floor: 0.80,
+      slippage_bps: 10,
+      cash_yield_rate: 0,
+      etf_parking_mode: 'domestic_bond_gold',
+      enable_regime_timing: true,
+      enable_technical_filter: true,
+      include_heatmap: false,
+    },
+  },
+  {
+    label: '🌐 V5-P10+ 软刹车 + 全球避险ETF泊车 (低换手全天候)',
+    values: {
+      name: 'V5-P10+ 软回撤刹车 + 全球避险ETF低换手泊车',
+      start_date: '',
+      end_date: '',
+      model_mode: 'v5_hetero',
+      holding_mode: 'tranche',
+      regime_profile: 'v5_floor30',
+      weight_method: 'score_inv_vol',
+      n_tranches: 4,
+      tranche_step_days: 5,
+      target_holdings: 15,
+      buffer_rank: 35,
+      score_alpha: 0.5,
+      inv_vol_beta: 1.0,
+      max_vol_pct: 0.75,
+      min_mcap_yi: 0,
+      equity_budget_scale: 1.0,
+      enable_rescue_l3: true,
+      enable_soft_dd_brake: true,
+      soft_dd_warn_pct: 0.065,
+      soft_dd_hard_pct: 0.125,
+      soft_dd_floor_mult: 0.15,
+      soft_dd_peak_window: 90,
+      soft_dd_rec_ma: 10,
+      soft_dd_rec_floor: 0.80,
+      slippage_bps: 10,
+      cash_yield_rate: 0,
+      etf_parking_mode: 'global_safe_haven',
       enable_regime_timing: true,
       enable_technical_filter: true,
       include_heatmap: false,
@@ -97,6 +168,7 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       soft_dd_rec_floor: 0.70,
       slippage_bps: 10,
       cash_yield_rate: 0,
+      etf_parking_mode: 'off',
       enable_regime_timing: true,
       enable_technical_filter: true,
       include_heatmap: false,
@@ -131,6 +203,7 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       soft_dd_rec_floor: 0.80,
       slippage_bps: 10,
       cash_yield_rate: 0.02,
+      etf_parking_mode: 'off',
       enable_regime_timing: true,
       enable_technical_filter: true,
       include_heatmap: false,
@@ -165,6 +238,7 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       soft_dd_rec_floor: 0.80,
       slippage_bps: 20,
       cash_yield_rate: 0,
+      etf_parking_mode: 'off',
       enable_regime_timing: true,
       enable_technical_filter: true,
       include_heatmap: false,
@@ -193,6 +267,7 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       enable_soft_dd_brake: false,
       slippage_bps: 10,
       cash_yield_rate: 0,
+      etf_parking_mode: 'off',
       enable_regime_timing: true,
       enable_technical_filter: true,
       include_heatmap: false,
@@ -226,6 +301,7 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       non_bull_dl250_weight: 0.1,
       non_bull_bp250_weight: 0.1,
       cash_yield_rate: 0,
+      etf_parking_mode: 'off',
       enable_regime_timing: true,
       enable_technical_filter: true,
       include_heatmap: false,
@@ -243,6 +319,7 @@ export const BacktestCenterPage: React.FC = () => {
   const holdingMode = Form.useWatch('holding_mode', form) || 'tranche';
   const modelMode = Form.useWatch('model_mode', form) || 'v5_hetero';
   const enableSoftDdBrake = Form.useWatch('enable_soft_dd_brake', form) ?? true;
+  const etfParkingMode = Form.useWatch('etf_parking_mode', form) || 'off';
   const jobRef = useRef<RunningJobState | null>(null);
   const doneJobIdsRef = useRef<Set<string>>(new Set());
   jobRef.current = job;
@@ -738,6 +815,7 @@ export const BacktestCenterPage: React.FC = () => {
               non_bull_dl250_weight: 0.1,
               non_bull_bp250_weight: 0.1,
               cash_yield_rate: 0,
+              etf_parking_mode: 'off',
               enable_regime_timing: true,
               enable_technical_filter: true,
               include_ew_compare: false,
@@ -882,8 +960,16 @@ export const BacktestCenterPage: React.FC = () => {
                   <Form.Item name="slippage_bps" label="滑点 (bps)">
                     <InputNumber min={0} max={50} className="w-full" />
                   </Form.Item>
-                  <Form.Item name="cash_yield_rate" label="闲置现金底薪">
+                  <Form.Item
+                    name="cash_yield_rate"
+                    label={
+                      <Tooltip title="开启避险 ETF 泊车后将自动停用固定货基底薪，避免同一笔闲置现金重复计息">
+                        闲置现金底薪
+                      </Tooltip>
+                    }
+                  >
                     <Select
+                      disabled={etfParkingMode !== 'off'}
                       options={[
                         { value: 0, label: '0% (纯股票)' },
                         { value: 0.015, label: '1.5% 货基' },
@@ -1004,6 +1090,23 @@ export const BacktestCenterPage: React.FC = () => {
                 </Form.Item>
               </>
             )}
+            <Form.Item
+              name="etf_parking_mode"
+              label={
+                <Tooltip title="当大盘择时或软回撤刹车触发、闲置现金 ≥ 20% 时，自动将多余现金低换手泊入隔离 ETF 库中的 T+0 避险资产（留 5% 现金垫、≥10% 死区、20日轮动、严格 T-1 因果）">
+                  闲置现金避险 ETF 泊车
+                </Tooltip>
+              }
+            >
+              <Select
+                options={[
+                  { value: 'off', label: '关闭 · 纯股票 Alpha 口径 (默认)' },
+                  { value: 'money_only', label: '仅货币 ETF 泊车 (511880 银华日利)' },
+                  { value: 'domestic_bond_gold', label: '纯境内避险泊车 (国债5/10/30年 + 黄金ETF)' },
+                  { value: 'global_safe_haven', label: '全球避险动量泊车 (国债 + 黄金 + 纳指/标普)' },
+                ]}
+              />
+            </Form.Item>
             <div className="grid grid-cols-2 gap-y-1 gap-x-2 mb-3">
               <Form.Item name="enable_regime_timing" label="大盘择时" valuePropName="checked" className="mb-0">
                 <Switch size="small" />
@@ -1086,6 +1189,44 @@ export const BacktestCenterPage: React.FC = () => {
                   </div>
                 ))}
               </div>
+
+              {m.etf_parking_mode && m.etf_parking_mode !== 'off' && (
+                <div className="quant-card px-4 py-2.5 border border-amber-500/35 bg-amber-950/15 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Tag color="gold" className="m-0 font-semibold">
+                      低换手 ETF 泊车已启用
+                    </Tag>
+                    <span className="text-slate-200 font-medium">{m.etf_parking_label || m.etf_parking_mode}</span>
+                    {m.etf_parking_delta && (
+                      <>
+                        <span className="text-slate-400">
+                          年化增厚{' '}
+                          <b className={`num ${aShareColor(m.etf_parking_delta.delta_annualized_return)}`}>
+                            {fmtPct(m.etf_parking_delta.delta_annualized_return)}
+                          </b>
+                        </span>
+                        <span className="text-slate-400">
+                          最大回撤收窄{' '}
+                          <b className={`num ${m.etf_parking_delta.delta_max_drawdown >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                            {fmtPct(m.etf_parking_delta.delta_max_drawdown)}
+                          </b>
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-slate-400">
+                    <span>
+                      均泊车仓位 <b className="num text-amber-300">{((m.etf_parking_avg_weight || 0) * 100).toFixed(1)}%</b>
+                    </span>
+                    <span>
+                      调仓 <b className="num text-slate-200">{m.etf_parking_trade_days ?? 0}</b> 日
+                    </span>
+                    <span>
+                      泊车费+滑 <b className="num text-slate-200">¥{fmtNum(m.etf_parking_cost)}</b>
+                    </span>
+                  </div>
+                </div>
+              )}
 
               <div className="quant-card p-4">
                 <div className="flex flex-wrap justify-between items-center gap-2 mb-2 text-xs text-slate-400">
@@ -1194,6 +1335,15 @@ export const BacktestCenterPage: React.FC = () => {
                             <Tag color="default" className="m-0 mr-1">固定{r.rebalance_days}日</Tag>
                           )}
                           {r.target_holdings}股/滑点{r.slippage_bps}bp · 择时{r.enable_regime_timing ? '开' : '关'}
+                          {r.etf_parking_mode && r.etf_parking_mode !== 'off' && (
+                            <Tag color="gold" className="m-0 ml-1">
+                              {r.etf_parking_mode === 'money_only'
+                                ? '货基泊车'
+                                : r.etf_parking_mode === 'domestic_bond_gold'
+                                  ? '境内债金泊车'
+                                  : '全球避险泊车'}
+                            </Tag>
+                          )}
                         </span>
                       ),
                     },

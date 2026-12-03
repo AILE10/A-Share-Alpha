@@ -326,6 +326,20 @@ class RealtimeRegimeService:
 
             _emit("正在加载全市场 19/59 日历史基准缓存...", 0.28)
             base = self._ensure_baseline(client_db, live_date)
+            prev_open_raw = client_db.query_scalar(
+                "SELECT MAX(trade_date) FROM trade_calendar WHERE is_open = TRUE AND trade_date < ?",
+                [live_date],
+            )
+            prev_open_d = pd.to_datetime(prev_open_raw).date() if prev_open_raw is not None else None
+            # Only apply heuristic live pre_close vs base.last_close ex-right scaling when EOD baseline is strictly t-1!
+            # Otherwise a missed 15:30 sync (base on t-2) would falsely wipe out t-1 returns across ~4,000 stocks.
+            baseline_is_prev_open = (prev_open_d is None) or (base.last_eod_date == prev_open_d)
+            if not baseline_is_prev_open:
+                logger.warning(
+                    "RealtimeRegime baseline EOD (%s) lags previous open day (%s); disabling heuristic ex-right ratio",
+                    base.last_eod_date,
+                    prev_open_d,
+                )
             csi_now = float(csi_q["close"])
             ma20_now = (base.idx_sum_19 + csi_now) / (base.idx_cnt_19 + 1) if (base.idx_cnt_19 + 1) >= 15 else np.nan
             ma60_now = (base.idx_sum_59 + csi_now) / (base.idx_cnt_59 + 1) if (base.idx_cnt_59 + 1) >= 30 else np.nan
@@ -371,10 +385,10 @@ class RealtimeRegimeService:
                 adj = base.last_adj.get(code)
                 if s19 is None or c19 is None or adj is None:
                     continue
-                # Account for ex-dividend/split on day T via exact exchange ex-ref pre_close vs prior close
+                # Account for ex-dividend/split on day T via exact exchange ex-ref pre_close vs prior close (strictly t-1!)
                 last_c = base.last_close.get(code)
                 eff_adj = adj
-                if last_c is not None and last_c > 0 and np.isfinite(pre_c) and pre_c > 0:
+                if baseline_is_prev_open and last_c is not None and last_c > 0 and np.isfinite(pre_c) and pre_c > 0:
                     if abs(last_c - pre_c) / last_c > 0.005:
                         eff_adj = adj * (last_c / pre_c)
                 live_hfq = price * eff_adj

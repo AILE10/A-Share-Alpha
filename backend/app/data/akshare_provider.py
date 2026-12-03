@@ -8,7 +8,7 @@ full backup in DataSyncService.
 from __future__ import annotations
 
 import time
-from datetime import date
+from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
@@ -528,8 +528,77 @@ class AKShareProvider(DataProvider):
                     logger.warning("AKShare EM bars %s failed: %s", ts_code, exc)
         return retry_call(retries=2)(self._bars_tx)(ts_code, start, end)
 
+    def _fetch_tx_index_kline(self, index_code: str, start: date, end: date) -> pd.DataFrame:
+        """Fetch real benchmark index daily OHLCV from Tencent kline CDN (finalized immediately at 15:00 close,
+        avoiding Sina's 2-3h post-close publication lag)."""
+        meta = BENCHMARK_INDEX_META.get(index_code)
+        ak_symbol = meta["ak_symbol"] if meta else ts_code_to_ak_prefix(index_code)
+        client = self._get_tx_client()
+        url = "https://web.ifzq.gtimg.cn/appstock/app/kline/kline"
+
+        fetch_start = start - timedelta(days=15)
+        windows: list[tuple[date, date]] = []
+        cur = fetch_start
+        while cur <= end:
+            nxt = date(min(end.year, cur.year + 1), 12, 31)
+            if nxt > end:
+                nxt = end
+            windows.append((cur, nxt))
+            cur = date(nxt.year + 1, 1, 1)
+
+        rows: list[list] = []
+        for w_start, w_end in windows:
+            resp = client.get(
+                url,
+                params={"param": f"{ak_symbol},day,{w_start.isoformat()},{w_end.isoformat()},640"},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            node = (payload.get("data") or {}).get(ak_symbol)
+            if isinstance(node, dict) and node.get("day"):
+                rows.extend(node["day"])
+
+        if not rows:
+            return empty_frame(INDEX_BAR_COLUMNS)
+
+        parsed = []
+        for r in rows:
+            if not isinstance(r, list) or len(r) < 6:
+                continue
+            try:
+                d_val = date.fromisoformat(str(r[0])[:10])
+                op = float(r[1])
+                cl = float(r[2])
+                hi = float(r[3])
+                lo = float(r[4])
+                vol = float(r[5]) * 100.0  # lots -> shares (matches Sina unit)
+            except (TypeError, ValueError):
+                continue
+            parsed.append((d_val, op, hi, lo, cl, vol))
+
+        if not parsed:
+            return empty_frame(INDEX_BAR_COLUMNS)
+
+        df = pd.DataFrame(parsed, columns=["trade_date", "open", "high", "low", "close", "volume"])
+        df = df.drop_duplicates("trade_date", keep="last").sort_values("trade_date").reset_index(drop=True)
+        df["index_code"] = index_code
+        df["pre_close"] = df["close"].shift(1)
+        df["amount"] = np.nan
+        df["pct_chg"] = (df["close"] / df["pre_close"] - 1.0) * 100.0
+        df = df[(df["trade_date"] >= start) & (df["trade_date"] <= end)]
+        return df[INDEX_BAR_COLUMNS].reset_index(drop=True)
+
     @retry_call(retries=3)
     def get_index_daily(self, index_code: str, start: date, end: date) -> pd.DataFrame:
+        # Primary: Tencent index kline CDN (published immediately at 15:00 close, zero Sina EOD lag)
+        try:
+            tx_df = self._fetch_tx_index_kline(index_code, start, end)
+            if not tx_df.empty:
+                return tx_df
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Tencent index kline %s failed, falling back to Sina: %s", index_code, exc)
+
+        # Fallback: AKShare Sina index daily
         self._throttle()
         meta = BENCHMARK_INDEX_META.get(index_code)
         ak_symbol = meta["ak_symbol"] if meta else ts_code_to_ak_prefix(index_code)
@@ -871,6 +940,193 @@ class AKShareProvider(DataProvider):
                 for res in pool.map(_fetch_chunk, chunks):
                     rows.extend(res)
         return pd.DataFrame(rows, columns=SPOT_COLUMNS) if rows else empty_frame(SPOT_COLUMNS)
+
+    def get_etf_daily_bars(self, ts_code: str, start: date, end: date) -> pd.DataFrame:
+        """Fetch real unadjusted + backward-adjusted (hfq) ETF daily OHLCV via keep-alive Tencent CDN."""
+        import json
+
+        norm = normalize_ts_code(ts_code)
+        symbol = ts_code_to_ak_prefix(norm)
+        url = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+        client = self._get_tx_client()
+        fetch_start = start - timedelta(days=20)
+
+        def _fetch_leg(adjust: str) -> pd.DataFrame:
+            windows: list[tuple[date, date]] = []
+            cur = fetch_start
+            while cur <= end:
+                nxt = date(min(end.year, cur.year + 1), 12, 31)
+                if nxt > end:
+                    nxt = end
+                windows.append((cur, nxt))
+                cur = date(nxt.year + 1, 1, 1)
+            rows: list[list] = []
+            key_order = ("hfqday", "day", "qfqday") if adjust == "hfq" else ("day", "hfqday", "qfqday")
+            for w_start, w_end in windows:
+                resp = client.get(
+                    url,
+                    params={
+                        "_var": f"etf_day{adjust}{w_start.year}",
+                        "param": f"{symbol},day,{w_start.isoformat()},{w_end.isoformat()},640,{adjust}",
+                    },
+                )
+                resp.raise_for_status()
+                txt = resp.text
+                idx = txt.find("={")
+                if idx < 0:
+                    continue
+                payload = json.loads(txt[idx + 1 :])
+                node = (payload.get("data") or {}).get(symbol)
+                if not isinstance(node, dict):
+                    continue
+                for k in key_order:
+                    if k in node and node[k]:
+                        rows.extend(node[k])
+                        break
+            parsed = []
+            for r in rows:
+                if not isinstance(r, list) or len(r) < 6:
+                    continue
+                try:
+                    d_val = date.fromisoformat(str(r[0])[:10])
+                    op, cl, hi, lo = float(r[1]), float(r[2]), float(r[3]), float(r[4])
+                    vol = float(r[5]) * 100.0  # lots -> shares
+                    amt = float(r[8]) * 10000.0 if (len(r) > 8 and r[8] not in ("", None)) else np.nan
+                except (TypeError, ValueError):
+                    continue
+                if cl > 0:
+                    parsed.append((d_val, op, hi, lo, cl, vol, amt))
+            if not parsed:
+                return pd.DataFrame(columns=["trade_date", "open", "high", "low", "close", "volume", "amount"])
+            df = pd.DataFrame(parsed, columns=["trade_date", "open", "high", "low", "close", "volume", "amount"])
+            return df.drop_duplicates("trade_date", keep="last").sort_values("trade_date").reset_index(drop=True)
+
+        raw = _fetch_leg("")
+        if raw.empty:
+            return pd.DataFrame(
+                columns=[
+                    "ts_code", "trade_date", "open", "high", "low", "close", "pre_close",
+                    "hfq_open", "hfq_close", "volume", "amount", "pct_chg", "source",
+                ]
+            )
+        hfq = _fetch_leg("hfq")
+        if not hfq.empty:
+            merged = raw.merge(
+                hfq[["trade_date", "open", "close"]].rename(columns={"open": "hfq_open", "close": "hfq_close"}),
+                on="trade_date",
+                how="left",
+            )
+            # CRITICAL: Tencent publishes raw `day` at 15:00 close while `hfqday` lags until night!
+            # NEVER `.fillna(raw_close)` directly — that mixes raw scale (e.g. 101.023) with hfq scale
+            # (e.g. 1.343) and creates fake +7400% jumps. Always forward-fill multiplicative `adj_ratio = hfq/raw`!
+            valid_ratio = (
+                merged["hfq_close"].notna()
+                & (merged["hfq_close"] > 0)
+                & merged["close"].notna()
+                & (merged["close"] > 0)
+            )
+            adj_ratio = pd.Series(np.nan, index=merged.index, dtype=float)
+            adj_ratio.loc[valid_ratio] = merged.loc[valid_ratio, "hfq_close"] / merged.loc[valid_ratio, "close"]
+            adj_ratio = adj_ratio.ffill().bfill().fillna(1.0)
+            merged["hfq_open"] = merged["hfq_open"].where(
+                merged["hfq_open"].notna() & (merged["hfq_open"] > 0),
+                merged["open"] * adj_ratio,
+            )
+            merged["hfq_close"] = merged["hfq_close"].where(
+                merged["hfq_close"].notna() & (merged["hfq_close"] > 0),
+                merged["close"] * adj_ratio,
+            )
+            merged.attrs["hfq_available"] = bool(valid_ratio.any())
+        else:
+            merged = raw.copy()
+            merged["hfq_open"] = merged["open"]
+            merged["hfq_close"] = merged["close"]
+            merged.attrs["hfq_available"] = False
+
+        merged = merged.sort_values("trade_date").reset_index(drop=True)
+        merged["ts_code"] = norm
+        merged["pre_close"] = merged["close"].shift(1)
+        merged["pct_chg"] = (merged["hfq_close"] / merged["hfq_close"].shift(1) - 1.0) * 100.0
+        merged["source"] = "tencent"
+        merged = merged[(merged["trade_date"] >= start) & (merged["trade_date"] <= end)]
+        return merged[
+            [
+                "ts_code", "trade_date", "open", "high", "low", "close", "pre_close",
+                "hfq_open", "hfq_close", "volume", "amount", "pct_chg", "source",
+            ]
+        ].reset_index(drop=True)
+
+    def get_etf_premium_map(self, ts_codes: list[str]) -> dict[str, dict]:
+        """Fetch real ETF market price & official latest unit NAV via Tencent (`qt.gtimg.cn`) to compute premium rate.
+
+        Never fabricates NAV: missing/invalid NAV is tagged `DEGRADED_MISSING` with `premium_pct=None`.
+        """
+        if not ts_codes:
+            return {}
+        norm_codes = [normalize_ts_code(c) for c in ts_codes]
+        q_items: list[str] = []
+        for c in norm_codes:
+            sym = c.split(".")[0]
+            q_items.append(ts_code_to_ak_prefix(c))
+            q_items.append(f"jj{sym}")
+
+        client = self._get_tx_client()
+        price_map: dict[str, float] = {}
+        nav_map: dict[str, tuple[float, str]] = {}
+        try:
+            resp = client.get(f"https://qt.gtimg.cn/q={','.join(q_items)}")
+            resp.raise_for_status()
+            text = resp.content.decode("gbk", errors="ignore")
+            for line in text.strip().splitlines():
+                if '="' not in line:
+                    continue
+                lhs, rhs = line.split('="', 1)
+                key = lhs.split("v_")[-1].strip()
+                parts = rhs.rstrip('";').split("~")
+                if key.startswith("jj") and len(parts) >= 9:
+                    sym = key[2:]
+                    try:
+                        nav_v = float(parts[5]) if parts[5] not in ("", "-") else 0.0
+                    except ValueError:
+                        nav_v = 0.0
+                    nav_d = str(parts[8]).strip()
+                    if nav_v > 0:
+                        nav_map[sym] = (nav_v, nav_d)
+                elif len(parts) >= 35:
+                    norm = normalize_ts_code(key)
+                    try:
+                        lp = float(parts[3]) if parts[3] not in ("", "-") else 0.0
+                    except ValueError:
+                        lp = 0.0
+                    if lp > 0:
+                        price_map[norm] = lp
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Tencent ETF premium lookup failed (degrading cleanly): %s", exc)
+
+        out: dict[str, dict] = {}
+        for c in norm_codes:
+            sym = c.split(".")[0]
+            px = price_map.get(c)
+            nv_info = nav_map.get(sym)
+            if px is not None and px > 0 and nv_info is not None and nv_info[0] > 0:
+                nv, nd = nv_info
+                prem = (px / nv) - 1.0
+                out[c] = {
+                    "price": round(px, 3),
+                    "nav": round(nv, 4),
+                    "nav_date": nd,
+                    "premium_pct": round(float(prem), 4),
+                    "status": "OK",
+                }
+            else:
+                out[c] = {
+                    "price": round(px, 3) if px else None,
+                    "nav": round(nv_info[0], 4) if nv_info else None,
+                    "nav_date": nv_info[1] if nv_info else "",
+                    "premium_pct": None,
+                    "status": "DEGRADED_MISSING",
+                }
+        return out
 
     def get_realtime_spot(self, ts_codes: list[str] | None = None) -> pd.DataFrame:
         # Tencent batch quote returns real L1 bid1/ask1 rapidly for both Top-100 and full-market scans

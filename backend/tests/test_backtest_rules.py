@@ -1116,3 +1116,80 @@ class TestV5P10ProductionPipeline:
         s_off = compute_soft_dd_brake(hist_hard, SoftDrawdownBrakeConfig(enabled=False))
         assert s_off.status == "NORMAL"
         assert s_off.exposure_mult == 1.0
+
+    def test_audit_phase_a_b_sync_fees_odd_lot_and_sortino(self, tmp_path):
+        from datetime import date as _date
+
+        from app.backtest.matching import BarQuote, compute_fees, match_order
+        from app.backtest.metrics import compute_backtest_metrics
+        from app.data.sync_service import DataSyncService
+        from app.db.duckdb_client import DuckDBClient
+
+        # 1) Date-aware statutory stamp duty: 0.10% pre-2023-08-28, 0.05% on/after
+        f_pre = compute_fees("SELL", 100_000.0, trade_date=_date(2023, 8, 25))
+        f_post = compute_fees("SELL", 100_000.0, trade_date=_date(2023, 8, 28))
+        assert f_pre.stamp_duty == pytest.approx(100.0)
+        assert f_post.stamp_duty == pytest.approx(50.0)
+
+        # 2) Partial odd-lot SELL (<100 shares when < sellable_shares) MUST be rejected, full odd-lot clearance allowed
+        q = BarQuote(ts_code="000001.SZ", open=10.0, high=10.2, low=9.9, close=10.0, pre_close=10.0, volume=100_000.0)
+        r_bad = match_order(q, "SELL", requested_qty=50, sellable_shares=500, total_shares=500)
+        assert r_bad.filled is False and r_bad.reject_code == "ODD_LOT_PARTIAL_SELL"
+        r_full_odd = match_order(q, "SELL", requested_qty=50, sellable_shares=50, total_shares=50)
+        assert r_full_odd.filled is True and r_full_odd.filled_qty == 50
+
+        # 3) Volume participation cap restricts buys to <= 5% of daily bar volume
+        q_thin = BarQuote(ts_code="000001.SZ", open=10.0, high=10.2, low=9.9, close=10.0, pre_close=10.0, volume=10_000.0)
+        r_cap = match_order(q_thin, "BUY", requested_qty=2_000, available_cash=1_000_000.0, max_volume_participation=0.05)
+        assert r_cap.filled is True and r_cap.filled_qty == 500  # 5% of 10,000 = 500 shares
+
+        # 4) sync_stock_basic(with_industry=False) preserves existing Shenwan L1 industries & _anchor_adj_factor accepts 4-tuple
+        tmp_db = DuckDBClient(tmp_path / "sync_audit.duckdb")
+        try:
+            tmp_db.upsert_df(
+                "stock_basic",
+                pd.DataFrame([{
+                    "ts_code": "000001.SZ", "symbol": "000001", "name": "平安银行",
+                    "exchange": "SZSE", "board": "MAIN", "sw_l1_code": "801780", "sw_l1_name": "银行",
+                    "list_date": _date(1991, 4, 3), "delist_date": None, "is_st_latest": False,
+                    "updated_at": pd.Timestamp("2026-11-28"),
+                }]),
+            )
+
+            class _StubProv:
+                def get_stock_list(self):
+                    return pd.DataFrame([{
+                        "ts_code": "000001.SZ", "symbol": "000001", "name": "平安银行",
+                        "exchange": "SZSE", "board": "MAIN", "list_date": _date(1991, 4, 3), "delist_date": None,
+                    }])
+
+                def close(self):
+                    pass
+
+            svc = DataSyncService(db=tmp_db, primary=_StubProv(), backup=_StubProv())
+            svc.sync_stock_basic(with_industry=False)
+            ind_after = tmp_db.query_scalar("SELECT sw_l1_name FROM stock_basic WHERE ts_code='000001.SZ'")
+            assert ind_after == "银行"  # MUST NOT be wiped to "未分类"!
+
+            bars_df = pd.DataFrame([{
+                "trade_date": _date(2026, 11, 28), "open": 10.0, "high": 10.2, "low": 9.9,
+                "close": 10.1, "pre_close": 10.0, "adj_factor": 1.0,
+            }])
+            anchored = svc._anchor_adj_factor(
+                "000001.SZ",
+                bars_df,
+                anchor_map={"000001.SZ": (_date(2026, 11, 27), 2.5, 10.0, 9.95)},  # 4-tuple!
+            )
+            assert float(anchored["adj_factor"].iloc[0]) == pytest.approx(2.5)
+        finally:
+            tmp_db.close()
+
+        # 5) Sortino uses all-N-day downside deviation & monthly_returns includes the first month
+        idx = pd.bdate_range("2025-01-02", periods=65)
+        vals = np.linspace(1_000_000.0, 1_120_000.0, len(idx))
+        vals[10] *= 0.99
+        nav = pd.Series(vals, index=idx)
+        m, _ = compute_backtest_metrics(nav, None, None, [], 0.0, 0.0, 0.0, 0.0, 0.0)
+        assert len(m["monthly_returns"]) == 4  # Jan, Feb, Mar, Apr (first month preserved!)
+        assert m["monthly_returns"][0]["month"] == "2025-01"
+        assert m["sortino_ratio"] > m["sharpe_ratio"]  # Rare mild dip -> true all-N Sortino exceeds Sharpe!

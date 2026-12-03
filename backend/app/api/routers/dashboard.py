@@ -33,7 +33,7 @@ router = APIRouter(tags=["Dashboard & Data"])
 
 
 class SyncRequest(BaseModel):
-    mode: Literal["incremental", "active_market", "sample_60", "top100_snapshot"] = "incremental"
+    mode: Literal["incremental", "active_market", "sample_60", "top100_snapshot", "etf_sync"] = "incremental"
     n_stocks: int = 60
     max_stocks: int | None = None
     min_amount: float = 40_000_000.0
@@ -49,10 +49,18 @@ def get_header_status() -> dict:
     reg_df = db.query_df(
         "SELECT trade_date, regime, target_exposure, style_mode, min_mcap_quantile, "
         "csi1000_close, csi1000_ma20, csi1000_ma60, csi300_close, breadth_above_ma20 "
-        "FROM market_regime_daily ORDER BY trade_date DESC LIMIT 1"
+        "FROM market_regime_daily ORDER BY trade_date DESC LIMIT 2"
     )
     if not reg_df.empty:
         r = reg_df.iloc[0]
+        prev_r = reg_df.iloc[1] if len(reg_df) >= 2 else None
+        c1000_pct = None
+        c300_pct = None
+        if prev_r is not None:
+            if pd.notna(r["csi1000_close"]) and pd.notna(prev_r["csi1000_close"]) and float(prev_r["csi1000_close"]) > 0:
+                c1000_pct = round((float(r["csi1000_close"]) / float(prev_r["csi1000_close"]) - 1.0) * 100.0, 2)
+            if pd.notna(r["csi300_close"]) and pd.notna(prev_r["csi300_close"]) and float(prev_r["csi300_close"]) > 0:
+                c300_pct = round((float(r["csi300_close"]) / float(prev_r["csi300_close"]) - 1.0) * 100.0, 2)
         regime = {
             "trade_date": str(pd.to_datetime(r["trade_date"]).date()),
             "regime": str(r["regime"]),
@@ -60,9 +68,11 @@ def get_header_status() -> dict:
             "style_mode": str(r["style_mode"]) if ("style_mode" in r.index and pd.notna(r["style_mode"])) else "ALL_CAP",
             "min_mcap_quantile": float(r["min_mcap_quantile"]) if ("min_mcap_quantile" in r.index and pd.notna(r["min_mcap_quantile"])) else 0.0,
             "csi1000_close": float(r["csi1000_close"]) if pd.notna(r["csi1000_close"]) else None,
+            "csi1000_pct_chg": c1000_pct,
             "csi1000_ma20": float(r["csi1000_ma20"]) if pd.notna(r["csi1000_ma20"]) else None,
             "csi1000_ma60": float(r["csi1000_ma60"]) if pd.notna(r["csi1000_ma60"]) else None,
             "csi300_close": float(r["csi300_close"]) if ("csi300_close" in r.index and pd.notna(r["csi300_close"])) else None,
+            "csi300_pct_chg": c300_pct,
             "breadth_above_ma20": float(r["breadth_above_ma20"]) if pd.notna(r["breadth_above_ma20"]) else None,
             "is_realtime": False,
         }
@@ -119,6 +129,19 @@ def get_dashboard_summary() -> dict:
 
     if not reg_df.empty:
         latest = reg_df.iloc[0]
+        prev_row = reg_df.iloc[1] if len(reg_df) >= 2 else None
+        c1000_pct = None
+        c300_pct = None
+        if prev_row is not None:
+            if pd.notna(latest["csi1000_close"]) and pd.notna(prev_row["csi1000_close"]) and float(prev_row["csi1000_close"]) > 0:
+                c1000_pct = round((float(latest["csi1000_close"]) / float(prev_row["csi1000_close"]) - 1.0) * 100.0, 2)
+            if (
+                "csi300_close" in latest.index
+                and pd.notna(latest["csi300_close"])
+                and pd.notna(prev_row["csi300_close"])
+                and float(prev_row["csi300_close"]) > 0
+            ):
+                c300_pct = round((float(latest["csi300_close"]) / float(prev_row["csi300_close"]) - 1.0) * 100.0, 2)
         regime_card = {
             "trade_date": str(pd.to_datetime(latest["trade_date"]).date()),
             "regime": str(latest["regime"]),
@@ -126,9 +149,11 @@ def get_dashboard_summary() -> dict:
             "style_mode": str(latest["style_mode"]) if ("style_mode" in latest.index and pd.notna(latest["style_mode"])) else "ALL_CAP",
             "min_mcap_quantile": float(latest["min_mcap_quantile"]) if ("min_mcap_quantile" in latest.index and pd.notna(latest["min_mcap_quantile"])) else 0.0,
             "csi1000_close": round(float(latest["csi1000_close"]), 2),
+            "csi1000_pct_chg": c1000_pct,
             "csi1000_ma20": round(float(latest["csi1000_ma20"]), 2) if pd.notna(latest["csi1000_ma20"]) else None,
             "csi1000_ma60": round(float(latest["csi1000_ma60"]), 2) if pd.notna(latest["csi1000_ma60"]) else None,
             "csi300_close": round(float(latest["csi300_close"]), 2) if ("csi300_close" in latest.index and pd.notna(latest["csi300_close"])) else None,
+            "csi300_pct_chg": c300_pct,
             "csi300_ma20": round(float(latest["csi300_ma20"]), 2) if ("csi300_ma20" in latest.index and pd.notna(latest["csi300_ma20"])) else None,
             "csi300_ma60": round(float(latest["csi300_ma60"]), 2) if ("csi300_ma60" in latest.index and pd.notna(latest["csi300_ma60"])) else None,
             "breadth_above_ma20": round(float(latest["breadth_above_ma20"]), 4),
@@ -209,11 +234,15 @@ def get_dashboard_summary() -> dict:
     risk_cfg = gw.risk.get_config()
     broker_cfg = gw.get_config()
 
-    # Risk watermark computation
+    # Risk watermark computation (strictly A-share stock caps; safe-haven ETF sleeve tracked separately!)
+    from app.core.constants import is_etf_code
+
     positions = acct_state.get("positions", [])
-    max_single_w = max((float(p.get("weight", 0.0)) for p in positions), default=0.0)
+    stock_positions = [p for p in positions if not is_etf_code(str(p.get("ts_code", "")))]
+    etf_parking_w = sum(float(p.get("weight", 0.0)) for p in positions if is_etf_code(str(p.get("ts_code", ""))))
+    max_single_w = max((float(p.get("weight", 0.0)) for p in stock_positions), default=0.0)
     ind_weights: dict[str, float] = {}
-    for p in positions:
+    for p in stock_positions:
         ind = p.get("sw_l1_name") or "未分类"
         ind_weights[ind] = ind_weights.get(ind, 0.0) + float(p.get("weight", 0.0))
     max_ind_name, max_ind_w = ("无", 0.0)
@@ -276,6 +305,7 @@ def get_dashboard_summary() -> dict:
             "max_industry_name": max_ind_name,
             "max_industry_weight": round(max_ind_w, 4),
             "industry_limit": risk_cfg["max_industry_weight"],
+            "etf_parking_weight": round(etf_parking_w, 4),
             "current_drawdown": acct_state.get("account", {}).get("current_drawdown", 0.0),
             "drawdown_warn": -risk_cfg["drawdown_warn_pct"],
             "drawdown_halt": -risk_cfg["drawdown_halt_pct"],
@@ -373,6 +403,10 @@ def get_data_status() -> dict:
             ckpt = None
     cf_ratio = cf_stocks / max(stocks, 1)
     cf_status = "OK" if cf_ratio >= 0.70 else ("PARTIAL_DEGRADED" if cf_ok > 0 else "DEGRADED_MISSING")
+    etf_synced = int(db.query_scalar("SELECT COUNT(DISTINCT ts_code) FROM etf_daily_bars") or 0)
+    etf_safe_cnt = int(db.query_scalar("SELECT COUNT(*) FROM etf_basic WHERE is_safe_haven = TRUE") or 0)
+    etf_bar_rows = int(db.query_scalar("SELECT COUNT(*) FROM etf_daily_bars") or 0)
+    etf_dr = db.query_df("SELECT MIN(trade_date) min_d, MAX(trade_date) max_d FROM etf_daily_bars").iloc[0]
     return to_jsonable({
         "total_listed_stocks": total_listed,
         "stocks_synced": stocks,
@@ -397,7 +431,53 @@ def get_data_status() -> dict:
         "sources": sources,
         "boards": boards,
         "sync_checkpoint": ckpt,
+        "etf_synced": etf_synced,
+        "etf_safe_haven_count": etf_safe_cnt,
+        "etf_bar_rows": etf_bar_rows,
+        "etf_date_range": [
+            str(pd.to_datetime(etf_dr["min_d"]).date()) if pd.notna(etf_dr["min_d"]) else None,
+            str(pd.to_datetime(etf_dr["max_d"]).date()) if pd.notna(etf_dr["max_d"]) else None,
+        ],
     })
+
+
+@router.get("/etf/list")
+def list_synced_etfs() -> dict:
+    """Return isolated ETF catalog with latest closing bar stats."""
+    db = get_duckdb()
+    df = db.query_df(
+        """
+        WITH latest AS (
+            SELECT ts_code, close, pct_chg, amount, trade_date,
+                   ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY trade_date DESC) AS rn
+            FROM etf_daily_bars
+        ),
+        cnts AS (
+            SELECT ts_code, COUNT(*) AS bar_count, MIN(trade_date) AS first_date, MAX(trade_date) AS last_date
+            FROM etf_daily_bars GROUP BY ts_code
+        )
+        SELECT b.ts_code, b.name, b.category, b.is_t0, b.is_safe_haven, b.list_date,
+               l.close AS latest_close, l.pct_chg AS latest_pct_chg, l.amount AS latest_amount,
+               c.bar_count, c.first_date, c.last_date
+        FROM etf_basic b
+        LEFT JOIN latest l ON b.ts_code = l.ts_code AND l.rn = 1
+        LEFT JOIN cnts c ON b.ts_code = c.ts_code
+        ORDER BY b.is_safe_haven DESC, b.category, b.ts_code
+        """
+    )
+    items = df.to_dict("records") if not df.empty else []
+    return to_jsonable({"count": len(items), "items": items})
+
+
+@router.get("/etf/parking-preview")
+def get_etf_parking_preview(
+    mode: Literal["off", "money_only", "domestic_bond_gold", "global_safe_haven"] = "global_safe_haven",
+    live_premium: bool = True,
+) -> dict:
+    """Preview causal safe-haven ETF cash-parking target allocation, MA20 trends & live QDII premium guard."""
+    from app.strategy.etf_parking import build_live_etf_parking_snapshot
+
+    return to_jsonable(build_live_etf_parking_snapshot(get_duckdb(), mode=mode, fetch_live_premium=live_premium))
 
 
 @router.post("/data/sync")
@@ -407,6 +487,7 @@ def trigger_data_sync(req: SyncRequest) -> dict:
         "incremental": "收盘日线与大盘状态增量同步",
         "sample_60": "60 只样本股初始化同步",
         "top100_snapshot": "Top-100 实时快照拉取",
+        "etf_sync": "独立避险与核心 ETF 历史及收盘同步",
     }
     kind = f"data_sync_{req.mode}"
 
@@ -421,7 +502,9 @@ def trigger_data_sync(req: SyncRequest) -> dict:
                 )
 
             _both("正在初始化数据同步服务...", 0.02)
-            if req.mode == "top100_snapshot":
+            if req.mode == "etf_sync":
+                out = svc.sync_etf_universe(progress=lambda msg, p: _both(msg, 0.05 + 0.92 * p))
+            elif req.mode == "top100_snapshot":
                 codes = svc.db.query_df(
                     "SELECT ts_code FROM daily_bars GROUP BY ts_code ORDER BY MAX(amount) DESC LIMIT 100"
                 )["ts_code"].tolist()

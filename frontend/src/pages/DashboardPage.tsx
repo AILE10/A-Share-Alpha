@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Button, Popconfirm, Progress, Spin, Table, Tag, message } from 'antd';
 import { CloudDownloadOutlined, DatabaseOutlined, ReloadOutlined, SyncOutlined } from '@ant-design/icons';
-import { aShareColor, api, fmtNum, fmtPct } from '../services/api';
+import { aShareColor, api, fmtNum, fmtPct, isEtfCode } from '../services/api';
 import { useAlphaWebSocket } from '../services/ws';
 import { useAsyncTask } from '../hooks/useAsyncTask';
 import { TaskProgressBanner } from '../components/common/TaskProgressBanner';
@@ -32,6 +32,7 @@ export const DashboardPage: React.FC = () => {
     kinds: [
       'data_sync_active_market',
       'data_sync_incremental',
+      'data_sync_etf_sync',
       'data_sync_sample_60',
       'data_sync_top100_snapshot',
       'paper_intraday',
@@ -43,6 +44,8 @@ export const DashboardPage: React.FC = () => {
         message.success('已完成 Top-100 盘中实时盯市与全市场大盘刷新');
       } else if (task.kind === 'data_sync_incremental') {
         message.success('已完成最新收盘日线增量同步、因子与大盘状态更新！');
+      } else if (task.kind === 'data_sync_etf_sync') {
+        message.success('已完成 15 只核心避险与宽基 ETF 独立库日线同步！');
       } else if (task.kind === 'data_sync_active_market') {
         message.success('全市场活跃 A 股同步与因子重算完成！');
       } else if (task.kind !== 'regime_refresh') {
@@ -128,6 +131,15 @@ export const DashboardPage: React.FC = () => {
       message.info('已启动收盘日线与大盘状态增量同步，进度实时展示');
     } catch (e: any) {
       message.error(e?.response?.data?.detail || '启动增量同步失败');
+    }
+  };
+
+  const handleEtfSync = async () => {
+    try {
+      await dashTask.startTask(() => api.triggerDataSync('etf_sync', { workers: 4 }));
+      message.info('已启动 15 只核心避险与宽基 ETF 独立表同步（零污染 A 股库）');
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '启动 ETF 同步失败');
     }
   };
 
@@ -252,16 +264,23 @@ export const DashboardPage: React.FC = () => {
     {
       title: '代码 / 名称',
       dataIndex: 'ts_code',
-      render: (_: any, r: any) => (
-        <div>
-          <span className="num font-semibold text-slate-100">{r.ts_code}</span>
-          <span className="ml-2 text-slate-300">{r.name}</span>
-          <Tag className="ml-2 text-[11px]" color="geekblue">{r.sw_l1_name}</Tag>
-        </div>
-      ),
+      render: (_: any, r: any) => {
+        const isEtf = isEtfCode(r.ts_code);
+        return (
+          <div>
+            <span className="num font-semibold text-slate-100">{r.ts_code}</span>
+            <span className="ml-2 text-slate-300">{r.name}</span>
+            {isEtf ? (
+              <Tag className="ml-2 text-[11px]" color="gold">避险ETF · T+0</Tag>
+            ) : (
+              <Tag className="ml-2 text-[11px]" color="geekblue">{r.sw_l1_name}</Tag>
+            )}
+          </div>
+        );
+      },
     },
     {
-      title: '持仓 / 可卖(T+1)',
+      title: '持仓 / 可卖(T+1/0)',
       dataIndex: 'total_shares',
       align: 'right' as const,
       render: (_: any, r: any) => (
@@ -273,17 +292,25 @@ export const DashboardPage: React.FC = () => {
     {
       title: '成本 / 现价',
       align: 'right' as const,
-      render: (_: any, r: any) => (
-        <span className="num">
-          {fmtNum(r.avg_cost)} / <span className="text-slate-100 font-semibold">{fmtNum(r.current_price)}</span>
-        </span>
-      ),
+      render: (_: any, r: any) => {
+        const d = isEtfCode(r.ts_code) ? 3 : 2;
+        return (
+          <span className="num">
+            {fmtNum(r.avg_cost, d)} / <span className="text-slate-100 font-semibold">{fmtNum(r.current_price, d)}</span>
+          </span>
+        );
+      },
     },
     {
       title: '止损位',
       dataIndex: 'stop_loss_price',
       align: 'right' as const,
-      render: (v: number) => <span className="num text-emerald-400">¥{fmtNum(v)}</span>,
+      render: (v: number, r: any) =>
+        isEtfCode(r.ts_code) || !v ? (
+          <Tag color="default" className="m-0 text-[11px]">泊车免止损</Tag>
+        ) : (
+          <span className="num text-emerald-400">¥{fmtNum(v)}</span>
+        ),
     },
     {
       title: '仓位',
@@ -314,6 +341,10 @@ export const DashboardPage: React.FC = () => {
             <span>
               默认策略（Champion V5-P10+ 软回撤刹车版）：42 因子异构多周期 (LGB 10/20/40d + Ridge) + 4 批 20 日错峰净额轮动 + 6.5%~12.5% 净值软回撤刹车/MA10 恢复 + 高波 25% 过滤 + Score×逆波 + G5 熊市 30% / L3 救生艇 · DuckDB 完整日线 {dataStatus?.stocks_synced ?? 0} 只真股 ({dataStatus?.date_range?.[0]} ~ {dataStatus?.date_range?.[1]})
             </span>
+            <Tag color={dataStatus?.etf_synced > 0 ? 'gold' : 'default'} className="m-0 text-[11px]">
+              独立 ETF: {dataStatus?.etf_synced ?? 0} 只
+              {dataStatus?.etf_date_range?.[0] ? ` (${dataStatus.etf_date_range[0]} ~ ${dataStatus.etf_date_range[1]})` : ' (待同步)'}
+            </Tag>
             {dataStatus?.partial_trailing_date && (
               <Tag color="warning" className="m-0 text-[11px]">
                 {dataStatus.partial_trailing_date} 仅同步 {dataStatus.partial_trailing_stocks} 股（建议点击收盘增量同步）
@@ -335,6 +366,21 @@ export const DashboardPage: React.FC = () => {
               disabled={dashTask.isRunning}
             >
               收盘增量同步
+            </Button>
+          </Popconfirm>
+          <Popconfirm
+            title="同步 15 只核心避险与宽基 ETF 独立日线库？"
+            description="写入隔离表 etf_basic / etf_daily_bars（含货币/国债/黄金/纳指/标普/宽基），绝不污染 4,111 只 A 股选股池与截面因子。"
+            onConfirm={handleEtfSync}
+            okText="同步 ETF"
+            cancelText="取消"
+          >
+            <Button
+              icon={<DatabaseOutlined />}
+              loading={dashTask.runningKind === 'data_sync_etf_sync'}
+              disabled={dashTask.isRunning}
+            >
+              同步 ETF 数据
             </Button>
           </Popconfirm>
           <Popconfirm
@@ -543,6 +589,7 @@ export const DashboardPage: React.FC = () => {
           </div>
           <div className="pt-2 border-t border-slate-800 text-xs text-slate-400 space-y-1">
             <div>DuckDB 真实日线: <span className="num text-slate-200">{fmtNum(dataStatus?.daily_bar_rows, 0)}</span> 行</div>
+            <div>独立 ETF 日线库: <span className="num text-amber-300">{dataStatus?.etf_synced ?? 0}</span> 只 (<span className="num text-slate-200">{fmtNum(dataStatus?.etf_bar_rows, 0)}</span> 行 · 含 {dataStatus?.etf_safe_haven_count ?? 0} 只避险)</div>
             <div>PIT 财报公告库: <span className="num text-slate-200">{fmtNum(dataStatus?.financial_pit_rows, 0)}</span> 条</div>
             <div>
               主力资金流状态:{' '}

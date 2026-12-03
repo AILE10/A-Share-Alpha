@@ -104,6 +104,7 @@ def analyze_factors(
     horizon: int = 5,
     decay_window: int = 20,
     status: dict[str, str] | None = None,
+    compute_correlation: bool = True,
 ) -> FactorAnalysis:
     dates = eligible.index
     fwd = fwd_ret.reindex_like(eligible).where(eligible)
@@ -189,27 +190,30 @@ def analyze_factors(
 
     # Mean cross-sectional Spearman correlation matrix (per-pair valid counts so partial factors stay exact)
     names = list(aligned_arrs.keys())
-    k = len(names)
-    corr_acc = np.zeros((k, k), dtype=float)
-    pair_cnt = np.zeros((k, k), dtype=float)
-    for i in rebalance_idx:
-        mat = np.column_stack([aligned_arrs[n][i] for n in names])
-        # drop all-NaN rows (ineligible stocks)
-        active_rows = ~np.isnan(mat).all(axis=1)
-        if active_rows.sum() < 10:
-            continue
-        sub = pd.DataFrame(mat[active_rows], columns=names)
-        # treat constant-zero degraded columns on date i as NaN so they don't dilute average correlation
-        col_stds = sub.std(numeric_only=True)
-        const_cols = col_stds[col_stds < 1e-12].index
-        if len(const_cols) > 0:
-            sub[const_cols] = np.nan
-        c = sub.rank().corr().to_numpy(dtype=float)
-        valid = ~np.isnan(c)
-        corr_acc[valid] += c[valid]
-        pair_cnt[valid] += 1.0
-    mean_corr = np.where(pair_cnt > 0, corr_acc / np.maximum(pair_cnt, 1.0), 0.0)
-    corr = pd.DataFrame(mean_corr, index=names, columns=names)
+    if compute_correlation:
+        k = len(names)
+        corr_acc = np.zeros((k, k), dtype=float)
+        pair_cnt = np.zeros((k, k), dtype=float)
+        for i in rebalance_idx:
+            mat = np.column_stack([aligned_arrs[n][i] for n in names])
+            # drop all-NaN rows (ineligible stocks)
+            active_rows = ~np.isnan(mat).all(axis=1)
+            if active_rows.sum() < 10:
+                continue
+            sub = pd.DataFrame(mat[active_rows], columns=names)
+            # treat constant-zero degraded columns on date i as NaN so they don't dilute average correlation
+            col_stds = sub.std(numeric_only=True)
+            const_cols = col_stds[col_stds < 1e-12].index
+            if len(const_cols) > 0:
+                sub[const_cols] = np.nan
+            c = sub.rank().corr().to_numpy(dtype=float)
+            valid = ~np.isnan(c)
+            corr_acc[valid] += c[valid]
+            pair_cnt[valid] += 1.0
+        mean_corr = np.where(pair_cnt > 0, corr_acc / np.maximum(pair_cnt, 1.0), 0.0)
+        corr = pd.DataFrame(mean_corr, index=names, columns=names)
+    else:
+        corr = pd.DataFrame(index=names, columns=names, dtype=float)
 
     return FactorAnalysis(
         ic_daily=pd.concat(rows, ignore_index=True),

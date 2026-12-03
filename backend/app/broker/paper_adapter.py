@@ -46,6 +46,13 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
                 .filter(PaperPosition.account_id == req.account_id, PaperPosition.ts_code == req.ts_code)
                 .first()
             )
+            from app.core.constants import is_etf_code, is_money_etf
+
+            eff_slippage_bps = (
+                1.0
+                if is_money_etf(req.ts_code)
+                else (min(self.slippage_bps, 5.0) if is_etf_code(req.ts_code) else self.slippage_bps)
+            )
             fill = match_order(
                 quote=quote,
                 side=req.side,
@@ -53,7 +60,7 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
                 available_cash=float(acct.cash),
                 sellable_shares=pos.sellable_shares if pos else 0,
                 total_shares=pos.total_shares if pos else 0,
-                slippage_bps=self.slippage_bps,
+                slippage_bps=eff_slippage_bps,
                 price_mode="intraday",
             )
 
@@ -88,6 +95,11 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
                 rcfg = session.get(RiskConfig, 1)
                 hard_stop_pct = float(rcfg.stock_hard_stop_pct) if rcfg else 0.08
                 if req.side == "BUY":
+                    from app.core.constants import is_safe_haven_etf, is_t0_etf
+
+                    t0_buy = is_t0_etf(req.ts_code)
+                    safe_etf = is_safe_haven_etf(req.ts_code)
+                    init_stop = 0.0 if safe_etf else (req.stop_loss_price or round(fill.exec_price * (1.0 - hard_stop_pct), 2))
                     if pos is None:
                         pos = PaperPosition(
                             account_id=req.account_id,
@@ -95,15 +107,15 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
                             name=req.name,
                             sw_l1_name=req.sw_l1_name,
                             total_shares=fill.filled_qty,
-                            sellable_shares=0,  # T+1 locked today!
-                            locked_today_shares=fill.filled_qty,
-                            locked_date=today_s,
+                            sellable_shares=fill.filled_qty if t0_buy else 0,  # T+0 ETFs immediately sellable; A-shares T+1 locked!
+                            locked_today_shares=0 if t0_buy else fill.filled_qty,
+                            locked_date="" if t0_buy else today_s,
                             avg_cost=fill.exec_price,
                             entry_date=today_s,
                             highest_price_since_entry=fill.exec_price,
                             current_price=fill.exec_price,
-                            stop_loss_price=req.stop_loss_price or round(fill.exec_price * (1.0 - hard_stop_pct), 2),
-                            atr_stop_price=req.stop_loss_price or round(fill.exec_price * (1.0 - hard_stop_pct), 2),
+                            stop_loss_price=init_stop,
+                            atr_stop_price=init_stop,
                             market_value=round(fill.filled_qty * fill.exec_price, 2),
                             unrealized_pnl=0.0,
                             unrealized_pnl_pct=0.0,
@@ -115,14 +127,16 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
                             (pos.avg_cost * pos.total_shares + fill.exec_price * fill.filled_qty) / new_total, 4
                         )
                         pos.total_shares = new_total
-                        if pos.locked_date == today_s:
+                        if t0_buy:
+                            pos.sellable_shares = min(new_total, int(pos.sellable_shares or 0) + fill.filled_qty)
+                        elif pos.locked_date == today_s:
                             pos.locked_today_shares = int(pos.locked_today_shares or 0) + fill.filled_qty
                         else:
                             pos.locked_today_shares = fill.filled_qty
                             pos.locked_date = today_s
                         pos.current_price = fill.exec_price
                         pos.highest_price_since_entry = max(float(pos.highest_price_since_entry or 0.0), fill.exec_price)
-                        pos.stop_loss_price = round(pos.avg_cost * (1.0 - hard_stop_pct), 2)
+                        pos.stop_loss_price = 0.0 if safe_etf else round(pos.avg_cost * (1.0 - hard_stop_pct), 2)
                         pos.market_value = round(pos.total_shares * fill.exec_price, 2)
                 else:
                     assert pos is not None
@@ -179,16 +193,53 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
         )
         acct.current_drawdown = round(acct.total_equity / max(acct.peak_equity, 1.0) - 1.0, 6)
 
-        # Synchronize fuse_status immediately on every equity update (preserving sticky HALTED!)
+        # Synchronize fuse_status immediately on every equity update (with 20-day cooldown anti-deadlock release!)
+        import json as _json
+
         rcfg = session.get(RiskConfig, 1)
         warn_pct = float(rcfg.drawdown_warn_pct) if rcfg else 0.11
         halt_pct = float(rcfg.drawdown_halt_pct) if rcfg else 0.12
-        if acct.current_drawdown <= -halt_pct:
-            acct.fuse_status = "HALTED"
-        elif acct.fuse_status == "HALTED":
-            # Sticky HALTED: only auto-releases if drawdown recovers comfortably above half-warn (or manual fuse-reset)
+        try:
+            fstate = _json.loads(acct.fuse_state_json) if acct.fuse_state_json else {}
+            if not isinstance(fstate, dict):
+                fstate = {}
+        except Exception:  # noqa: BLE001
+            fstate = {}
+        today_d = today_cn()
+        if acct.fuse_status == "HALTED":
+            # Check HALTED cooldown FIRST (matching step_drawdown_fuse in drawdown_fuse.py:195-207) so a
+            # 100%-cash account sitting at -14% drawdown actually exits HALTED after 20 trading days (~28 cal days)!
+            if not fstate.get("halted_since"):
+                fstate["halted_since"] = today_d.isoformat()
+                acct.fuse_state_json = _json.dumps(fstate, ensure_ascii=False)
+            cooldown_elapsed = False
+            halted_since_s = str(fstate.get("halted_since") or "")
+            if halted_since_s:
+                try:
+                    hs_d = _date.fromisoformat(halted_since_s[:10])
+                    nav_since = (
+                        session.query(PaperNavDaily)
+                        .filter(PaperNavDaily.account_id == acct.account_id, PaperNavDaily.trade_date > hs_d)
+                        .count()
+                    )
+                    cooldown_elapsed = (nav_since >= 20) or ((today_d - hs_d).days >= 28)
+                except ValueError:
+                    cooldown_elapsed = False
             if acct.current_drawdown > -warn_pct * 0.5:
                 acct.fuse_status = "NORMAL"
+                fstate.pop("halted_since", None)
+                acct.fuse_state_json = _json.dumps(fstate, ensure_ascii=False)
+            elif cooldown_elapsed:
+                acct.fuse_status = "WARNING"
+                acct.peak_equity = round(float(acct.total_equity), 2)
+                acct.current_drawdown = 0.0
+                acct.fuse_reset_date = today_d.isoformat()
+                fstate.pop("halted_since", None)
+                acct.fuse_state_json = _json.dumps(fstate, ensure_ascii=False)
+        elif acct.current_drawdown <= -halt_pct:
+            fstate["halted_since"] = today_d.isoformat()
+            acct.fuse_state_json = _json.dumps(fstate, ensure_ascii=False)
+            acct.fuse_status = "HALTED"
         elif acct.current_drawdown <= -warn_pct:
             acct.fuse_status = "WARNING"
         elif acct.fuse_status == "WARNING":

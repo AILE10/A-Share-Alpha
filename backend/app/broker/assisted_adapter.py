@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Callable
 
@@ -11,7 +12,7 @@ from app.broker.paper_adapter import PaperBrokerAdapter
 from app.broker.webhook import format_trade_ticket_markdown, send_dingtalk_markdown, send_wecom_markdown
 from app.core.calendar import today_cn
 from app.core.constants import LOT_SIZE
-from app.db.models import BrokerConfig, PaperAccount, PaperOrder, PaperPosition, RiskConfig
+from app.db.models import BrokerConfig, PaperAccount, PaperOrder, PaperPosition, RiskAuditLog, RiskConfig
 from app.db.sqlite_client import SQLiteDatabase, get_sqlite_db
 
 
@@ -116,6 +117,10 @@ class AssistedSignalAdapter(BaseBrokerAdapter):
                 raise KeyError(f"Order not found: {order_id}")
             if order.status != "PENDING_CONFIRM":
                 raise ValueError(f"Order {order_id} status is {order.status}, cannot confirm fill")
+            if filled_qty > int(order.request_qty or 0):
+                raise ValueError(
+                    f"回写成交股数 {filled_qty} 不得超过原风控审批委托数量 {order.request_qty}"
+                )
 
             acct = session.get(PaperAccount, order.account_id)
             if acct is None:
@@ -156,6 +161,24 @@ class AssistedSignalAdapter(BaseBrokerAdapter):
             order.transfer_fee = xfer
             order.slippage_cost = slip
             order.status = "FILLED"
+            session.add(
+                RiskAuditLog(
+                    order_id=order_id,
+                    ts_code=order.ts_code,
+                    side=order.side,
+                    decision="PASS",
+                    rule_name="ASSISTED_FILL_CONFIRMED",
+                    detail_json=json.dumps(
+                        {
+                            "message": f"人工辅助单回写成交 {filled_qty} 股 @ ¥{avg_fill_price:.2f} (原批复 {order.request_qty} 股)",
+                            "filled_qty": filled_qty,
+                            "request_qty": int(order.request_qty or 0),
+                            "avg_fill_price": avg_fill_price,
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+            )
 
             today_s = today_cn().isoformat()
             rcfg = session.get(RiskConfig, 1)

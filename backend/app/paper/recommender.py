@@ -274,26 +274,52 @@ class RecommendationEngine:
                 )
                 latest_df["score"] = score_series.to_numpy()
 
-        # Current holdings, account equity, NAV curve & live drawdown fuse state
+        # Current holdings, account equity, strictly prior EOD NAV curve & live drawdown fuse state
+        today_d = today_cn()
         with self.sqlite.session_scope() as session:
             acct_row = session.get(PaperAccount, account_id)
+            acct_cash = float(acct_row.cash) if acct_row is not None else 0.0
             acct_equity = float(acct_row.total_equity) if acct_row is not None else 0.0
             acct_fuse = str(acct_row.fuse_status) if acct_row is not None else "NORMAL"
             fuse_reset_s = str(acct_row.fuse_reset_date or "") if acct_row is not None else ""
             pos_rows = session.query(PaperPosition).filter(PaperPosition.account_id == account_id).all()
-            nav_q = session.query(PaperNavDaily.total_equity).filter(PaperNavDaily.account_id == account_id)
+            # Strictly exclude today's intraday PaperNavDaily row so today is NEVER double-counted in MA10/peak!
+            nav_q = session.query(PaperNavDaily.total_equity).filter(
+                PaperNavDaily.account_id == account_id,
+                PaperNavDaily.trade_date < today_d,
+            )
             if fuse_reset_s:
                 nav_q = nav_q.filter(PaperNavDaily.trade_date >= pd.to_datetime(fuse_reset_s).date())
             nav_hist_equities = [float(r[0]) for r in nav_q.order_by(PaperNavDaily.trade_date.asc()).all() if r[0] and r[0] > 0]
-            if acct_equity > 0:
-                nav_hist_equities.append(acct_equity)
-        held_map = {p.ts_code: p for p in pos_rows if p.total_shares > 0}
+        from app.core.constants import is_etf_code
+
+        # Exclude safe-haven ETF parking positions from A-share stock ranking/tranches while retaining their value in total equity!
+        etf_held_map = {p.ts_code: p for p in pos_rows if p.total_shares > 0 and is_etf_code(p.ts_code)}
+        held_map = {p.ts_code: p for p in pos_rows if p.total_shares > 0 and not is_etf_code(p.ts_code)}
         held_set = set(held_map.keys())
 
-        # Single-pass live quote fetch for holdings + Top-100 scored candidates (avoids rebuilding factors twice!)
-        top_candidates = list(score_series.sort_values(ascending=False).index[:100])
+        # Pre-filter candidates by static/regime eligibility (especially LARGE_CAP_RESCUE top-25% mcap!)
+        # BEFORE slicing Top-100 for live L1 quote fetch, so rescue picks NEVER miss live quotes!
+        elig_pre = f_run.universe.eligible.loc[latest_dt].copy()
+        close_pre = panel.close.loc[latest_dt].reindex(elig_pre.index).astype(float).fillna(0.0)
+        is_held_pre = pd.Series(elig_pre.index.isin(held_set), index=elig_pre.index)
+        if DEFAULT_MIN_PRICE > 0.0:
+            elig_pre = elig_pre & ((close_pre >= DEFAULT_MIN_PRICE) | is_held_pre)
+        if DEFAULT_MIN_MCAP_YI > 0.0 and latest_dt in panel.total_mv.index:
+            mcap_yi_pre = (panel.total_mv.loc[latest_dt].reindex(elig_pre.index) / 1e8).fillna(0.0)
+            elig_pre = elig_pre & ((mcap_yi_pre >= DEFAULT_MIN_MCAP_YI) | is_held_pre)
+        min_mcap_q_pre = float(regime_info.get("min_mcap_quantile") or 0.0)
+        if min_mcap_q_pre > 0.0 and latest_dt in f_run.universe.mcap_pct_rank.index:
+            mcap_ok_pre = f_run.universe.mcap_pct_rank.loc[latest_dt].reindex(elig_pre.index) >= min_mcap_q_pre
+            elig_pre = elig_pre & mcap_ok_pre.fillna(False)
+
+        # Single-pass live quote fetch for holdings + filtered Top-100 scored candidates
+        elig_scored = score_series[elig_pre.reindex(score_series.index).fillna(False)]
+        top_candidates = list(elig_scored.sort_values(ascending=False).index[:100])
+        if len(top_candidates) < 20:
+            top_candidates = list(score_series.sort_values(ascending=False).index[:100])
         if live_quotes is None and fetch_live_quotes_fn is not None:
-            watch_codes = list(dict.fromkeys([*held_set, *top_candidates]))[:100]
+            watch_codes = list(dict.fromkeys([*held_set, *etf_held_map.keys(), *top_candidates]))[:100]
             _emit(f"正在拉取持仓与 Top-{len(watch_codes)} 候选股盘中实时 L1 行情快照...", 0.72)
             try:
                 live_quotes = fetch_live_quotes_fn(watch_codes)
@@ -320,6 +346,20 @@ class RecommendationEngine:
             if code in panel.close.columns and pd.notna(panel.close.loc[latest_dt, code]):
                 return float(panel.close.loc[latest_dt, code])
             return held_map[code].current_price if code in held_map else 0.0
+
+        # Compute fresh post-MTM live equity ONCE (stocks + safe-haven ETFs + cash) and append to strictly historical nav_hist_equities
+        etf_live_mv = sum(
+            pos.total_shares * (float(quote_map[c]["last_price"]) if (c in quote_map and pd.notna(quote_map[c].get("last_price")) and float(quote_map[c]["last_price"]) > 0) else float(pos.current_price or pos.avg_cost or 0.0))
+            for c, pos in etf_held_map.items()
+        )
+        live_acct_equity = (
+            acct_cash + etf_live_mv + sum(pos.total_shares * _ref_price(c) for c, pos in held_map.items())
+            if (held_map or etf_held_map)
+            else acct_equity
+        )
+        if live_acct_equity > 0:
+            acct_equity = live_acct_equity
+            nav_hist_equities.append(live_acct_equity)
 
         dyn_cfg = dynamic_config or DynamicHoldingConfig()
         stopped_out: set[str] = set()
@@ -366,7 +406,10 @@ class RecommendationEngine:
             if soft_dd_step is not None and soft_dd_step.exposure_mult < 1.0:
                 eff_mult = min(eff_mult, float(soft_dd_step.exposure_mult))
             if acct_fuse == "WARNING":
-                eff_mult = min(eff_mult, float(DEFAULT_WARN_EXPOSURE_MULT))
+                # When V5 Soft Brake is already governing MA10 fast recovery (rec_floor=0.80),
+                # avoid legacy WARNING (0.70) crushing recovery below soft brake's intended level.
+                if soft_dd_step is None or soft_dd_step.status != "BRAKE_RECOVERING":
+                    eff_mult = min(eff_mult, float(DEFAULT_WARN_EXPOSURE_MULT))
                 eff_max_single = round(eff_max_single * DEFAULT_WARN_EXPOSURE_MULT, 4)
             target_exp = round(float(np.clip(target_exp * eff_mult, 0.0, 0.98)), 4)
         regime_info["target_exposure"] = target_exp
@@ -469,6 +512,13 @@ class RecommendationEngine:
                         break
                     if c in sel_t or not bool(tech.passed.loc[latest_dt].get(c, False)):
                         continue
+                    # Live intraday anti-chase guard: block brand-new entry at 14:40 if stock already surged >7% today
+                    q_live = quote_map.get(c)
+                    if q_live:
+                        lp = float(q_live.get("last_price") or 0.0)
+                        pc_l = float(q_live.get("pre_close") or 0.0)
+                        if lp > 0 and pc_l > 0 and (lp / pc_l - 1.0) > 0.07:
+                            continue
                     vp = float(v20_pct_row.get(c, np.nan)) if c in v20_pct_row.index else np.nan
                     if np.isfinite(vp) and vp > max_v_pct:
                         continue
@@ -502,10 +552,12 @@ class RecommendationEngine:
                     tranches: list[dict[str, float]] = json.loads(ts_row.tranches_json)
                     t_counter = int(ts_row.tranche_counter or 0)
                     last_rot = str(ts_row.last_rotate_date or "")
+                    prev_target_exp = float(ts_row.last_target_exp) if ts_row.last_target_exp is not None else -1.0
                 else:
                     tranches = []
                     t_counter = 0
                     last_rot = ""
+                    prev_target_exp = -1.0
 
             rotated_now = False
             pending_tranche_commit: dict | None = None
@@ -529,20 +581,36 @@ class RecommendationEngine:
                     t_counter += 1
                     rotated_now = True
 
-            if rotated_now and target_exp > 1e-6:
+            # Aggregate across active tranches, scale by target_exp * equity_budget_scale & project onto 12%/25% caps
+            eff_exp = min(0.98, target_exp * DEFAULT_EQUITY_BUDGET_SCALE)
+            regime_info["target_exposure"] = round(float(eff_exp), 4)
+            cur_exp_live = (
+                sum(pos.total_shares * _ref_price(c) for c, pos in held_map.items()) / max(acct_equity, 1.0)
+                if (held_map and acct_equity > 0)
+                else 0.0
+            )
+            exp_changed = (prev_target_exp >= 0.0) and (abs(eff_exp - prev_target_exp) > 0.05)
+            need_delever = cur_exp_live > eff_exp + 0.05
+            need_relever = (eff_exp > cur_exp_live + 0.08) and bool(held_set)
+            should_rebalance = bool(
+                rotated_now or exp_changed or need_delever or need_relever or acct_fuse == "HALTED" or (not held_set)
+            )
+            regime_info["is_tranche_day"] = bool(rotated_now)
+            regime_info["exp_changed"] = bool(exp_changed)
+            regime_info["pre_sell_exposure"] = round(float(cur_exp_live), 4)
+            regime_info["should_rebalance"] = should_rebalance
+
+            if (rotated_now or exp_changed) and eff_exp > 1e-6:
                 pending_tranche_commit = {
                     "n_tranches": n_tranches,
                     "step_days": step_days,
                     "tranche_counter": t_counter,
                     "tranches": tranches,
-                    "last_rotate_date": signal_date_str,
-                    "last_target_exp": float(target_exp),
+                    "last_rotate_date": signal_date_str if rotated_now else last_rot,
+                    "last_target_exp": float(eff_exp),
                 }
                 if persist and commit_tranche:
                     self.commit_tranche_state(account_id, pending_tranche_commit)
-
-            # Aggregate across active tranches, scale by target_exp * equity_budget_scale & project onto 12%/25% caps
-            eff_exp = min(0.98, target_exp * DEFAULT_EQUITY_BUDGET_SCALE)
             agg: dict[str, float] = {}
             active_k = sum(1 for tr in tranches if tr)
             if active_k > 0 and eff_exp > 1e-6:

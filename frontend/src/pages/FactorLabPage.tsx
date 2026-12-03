@@ -11,6 +11,7 @@ const DECAY_TAG: Record<string, { color: string; text: string }> = {
   STABLE: { color: 'cyan', text: '稳定有效' },
   DECAYING: { color: 'warning', text: '近20日衰减' },
   REVERSED: { color: 'error', text: 'IC反转预警' },
+  NOT_COMPUTED: { color: 'processing', text: '待计算' },
   INSUFFICIENT: { color: 'default', text: '样本不足' },
 };
 
@@ -66,7 +67,7 @@ export const FactorLabPage: React.FC = () => {
           // ignore
         }
       }
-      message.success(`已完成 ${library === 'v5_42' ? 'V5 42 因子' : '四维 20 因子'}重算与单因子检验 (${horizon}日)`);
+      message.success(`已完成全库因子重算与全周期 (5/10/20/40日) 单因子检验`);
     },
     onError: (_task, errMsg) => {
       message.error(`因子重算失败: ${errMsg}`);
@@ -93,7 +94,7 @@ export const FactorLabPage: React.FC = () => {
 
   const handleRecompute = async () => {
     try {
-      await factorTask.startTask(() => api.recomputeFactorsAsync(horizon, library === 'v5_42'));
+      await factorTask.startTask(() => api.recomputeFactorsAsync(horizon, true, true));
     } catch (e: any) {
       message.error(e?.response?.data?.detail || '启动因子重算失败');
     }
@@ -284,7 +285,7 @@ export const FactorLabPage: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-slate-100 m-0">
-            因子实验室 · {library === 'v5_42' ? 'V5-P10 42 因子生产库' : 'V3 四维 20 基础因子'}单因子检验
+            因子实验室 · {library === 'v5_42' ? 'V5-P10+ 42 因子生产库' : 'V3 四维 20 基础因子'}单因子检验
           </h1>
           <div className="text-xs text-slate-400 mt-0.5">
             中位数填充 → MAD去极值 → 申万行业+对数市值OLS中性化 (+ V5 5维风格坐标) · 点击任意因子行查看 5 分层净值与 IC 时序
@@ -295,9 +296,9 @@ export const FactorLabPage: React.FC = () => {
             size="small"
             value={library}
             onChange={(v) => setLibrary(v)}
-            style={{ width: 175 }}
+            style={{ width: 185 }}
             options={[
-              { value: 'v5_42', label: 'V5-P10 42因子库 (生产)' },
+              { value: 'v5_42', label: 'V5-P10+ 42因子库 (生产)' },
               { value: 'v3_20', label: 'V3 20基础因子 (对照)' },
             ]}
           />
@@ -314,7 +315,7 @@ export const FactorLabPage: React.FC = () => {
             ]}
           />
           <Button type="primary" icon={<CalculatorOutlined />} loading={factorTask.isRunning} onClick={handleRecompute}>
-            重算当前周期因子
+            重算全周期因子
           </Button>
         </div>
       </div>
@@ -325,8 +326,8 @@ export const FactorLabPage: React.FC = () => {
         <Alert
           type="info"
           showIcon
-          message={`当前因子库（${library === 'v5_42' ? 'V5 42因子' : 'V3 20因子'}）在未来 ${horizon} 日周期下尚有部分扩展因子未完成单因子 IC 预计算`}
-          description="已跳过阻塞计算以秒开页面；点击右上角「重算当前周期因子」即可在后台补全全部 42 因子 IC/ICIR 与 5 分层净值曲线。"
+          message={`当前因子库（${library === 'v5_42' ? 'V5 42因子' : 'V3 20因子'}）在未来 ${horizon} 日周期下尚有部分因子待预计算（标记为「待计算」，非底层数据缺失）`}
+          description="已跳过阻塞计算以秒开页面；点击右上角「重算全周期因子」即可在后台一次补齐全部 42 因子在 5/10/20/40 日周期的 IC/ICIR、5 分层净值与截面相关性矩阵。"
         />
       )}
 

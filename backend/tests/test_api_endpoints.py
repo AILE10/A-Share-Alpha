@@ -22,6 +22,8 @@ def test_openapi_routes_registered():
         "/api/v1/dashboard/regime/refresh",
         "/api/v1/dashboard/regime/refresh-async",
         "/api/v1/data/status",
+        "/api/v1/etf/list",
+        "/api/v1/etf/parking-preview",
         "/api/v1/factors/meta",
         "/api/v1/factors/summary",
         "/api/v1/factors/correlation",
@@ -40,6 +42,7 @@ def test_openapi_routes_registered():
         "/api/v1/signals/refresh-async",
         "/api/v1/signals/kline/{ts_code}",
         "/api/v1/paper/account",
+        "/api/v1/paper/etf-parking",
         "/api/v1/paper/pre-market-unlock-async",
         "/api/v1/paper/intraday-refresh-async",
         "/api/v1/paper/rebalance-async",
@@ -59,6 +62,14 @@ def test_openapi_routes_registered():
 def test_core_routers_on_real_data(real_db, sample_codes):
     ds = dashboard.get_data_status()
     assert ds["stocks_synced"] >= 50
+    assert ds["etf_synced"] >= 15
+
+    etf_list = dashboard.list_synced_etfs()
+    assert etf_list["count"] >= 15
+
+    etf_prev = dashboard.get_etf_parking_preview(mode="global_safe_haven", live_premium=False)
+    assert etf_prev["synced"] is True
+    assert len(etf_prev["items"]) == 7
 
     hdr = dashboard.get_header_status()
     assert hdr["broker_mode"] in ("PAPER", "ASSISTED", "QMT")
@@ -80,6 +91,11 @@ def test_core_routers_on_real_data(real_db, sample_codes):
 
     fac_v5 = factors.get_factors_summary(horizon=5, decay_window=20, library="v5_42")
     assert len(fac_v5["factors"]) == 42
+
+    # Uncomputed horizon must clearly report NOT_COMPUTED (never misleading INSUFFICIENT)
+    fac_uncomp = factors.get_factors_summary(horizon=17, decay_window=20, library="v5_42")
+    assert fac_uncomp["needs_compute"] is True
+    assert all(x["decay_status"] == "NOT_COMPUTED" for x in fac_uncomp["factors"] if x["n_periods"] == 0)
 
     corr = factors.get_factor_correlation()
     assert len(corr["matrix"]) == len(ALL_FACTOR_NAMES) == 20

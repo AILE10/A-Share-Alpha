@@ -259,4 +259,6 @@ class TrancheState(Base):
     tranches_json: Mapped[str] = mapped_column(Text, default="[]")
     last_rotate_date: Mapped[str] = mapped_column(String(16), default="")
     last_target_exp: Mapped[float] = mapped_column(Float, default=-1.0)
+    etf_parking_mode: Mapped[str] = mapped_column(String(32), default="off")
+    etf_last_rotate_date: Mapped[str] = mapped_column(String(16), default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_cn, onupdate=_utcnow_cn)

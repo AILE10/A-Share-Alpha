@@ -463,3 +463,82 @@ def test_suspended_stock_rejected_and_st_5pct_limit(tmp_path):
         assert "涨停" in r_st.reject_reason or "LIMIT_UP" in r_st.reject_reason
     finally:
         sqlite.close()
+
+
+def test_record_daily_nav_reconciles_benchmark_lag(tmp_path, monkeypatch):
+    """Regression: once finalized EOD index_daily bars arrive, record_daily_nav must reconcile prior
+    lagged benchmark returns AND record the exact current-day index close without 1-day shift."""
+    from datetime import date
+
+    import pandas as pd
+
+    from app.core.constants import BENCHMARK_CSI1000, BENCHMARK_CSI300
+    from app.db.models import PaperNavDaily
+    from app.paper import service as paper_service_mod
+
+    sqlite = SQLiteDatabase(tmp_path / "nav_reconcile.db", initial_cash=500_000.0)
+    tmp_duck = DuckDBClient(tmp_path / "nav_reconcile.duckdb")
+    try:
+        # Pin clock to d2 so test stays 100% deterministic across future calendar dates
+        d0, d1, d2 = date(2026, 11, 26), date(2026, 11, 30), date(2026, 12, 1)
+        monkeypatch.setattr(paper_service_mod, "today_cn", lambda: d2)
+        tmp_duck.upsert_df(
+            "trade_calendar",
+            pd.DataFrame(
+                [
+                    {"trade_date": d0, "is_open": True, "prev_trade_date": None, "next_trade_date": d1},
+                    {"trade_date": d1, "is_open": True, "prev_trade_date": d0, "next_trade_date": d2},
+                    {"trade_date": d2, "is_open": True, "prev_trade_date": d1, "next_trade_date": None},
+                ]
+            ),
+        )
+        tmp_duck.upsert_df(
+            "daily_bars",
+            pd.DataFrame(
+                [
+                    {
+                        "ts_code": "600028.SH",
+                        "trade_date": d2,
+                        "open": 5.62,
+                        "high": 5.80,
+                        "low": 5.60,
+                        "close": 5.76,
+                        "pre_close": 5.62,
+                        "volume": 100_000.0,
+                        "amount": 576_000.0,
+                    }
+                ]
+            ),
+        )
+        tmp_duck.upsert_df(
+            "index_daily",
+            pd.DataFrame(
+                [
+                    {"index_code": BENCHMARK_CSI1000, "trade_date": d0, "open": 5600.0, "high": 5640.0, "low": 5455.0, "close": 5531.84, "pre_close": 5541.55, "volume": 1e10, "amount": None, "pct_chg": -0.18, "source": "test"},
+                    {"index_code": BENCHMARK_CSI1000, "trade_date": d1, "open": 6035.0, "high": 6279.0, "low": 5982.0, "close": 6265.01, "pre_close": 5982.91, "volume": 1e10, "amount": None, "pct_chg": 4.72, "source": "test"},
+                    {"index_code": BENCHMARK_CSI1000, "trade_date": d2, "open": 6218.0, "high": 6272.0, "low": 6145.0, "close": 6195.44, "pre_close": 6265.01, "volume": 1e10, "amount": None, "pct_chg": -1.11, "source": "test"},
+                    {"index_code": BENCHMARK_CSI300, "trade_date": d0, "open": 3918.0, "high": 3922.0, "low": 3877.0, "close": 3900.55, "pre_close": 3898.24, "volume": 1e10, "amount": None, "pct_chg": 0.06, "source": "test"},
+                    {"index_code": BENCHMARK_CSI300, "trade_date": d1, "open": 4051.0, "high": 4119.0, "low": 4026.0, "close": 4114.32, "pre_close": 4063.06, "volume": 1e10, "amount": None, "pct_chg": 1.26, "source": "test"},
+                    {"index_code": BENCHMARK_CSI300, "trade_date": d2, "open": 4075.0, "high": 4096.0, "low": 4066.0, "close": 4082.27, "pre_close": 4114.32, "volume": 1e10, "amount": None, "pct_chg": -0.78, "source": "test"},
+                ]
+            ),
+        )
+        # Seed stale/lagged prior PaperNavDaily rows (mimicking the 1-day Sina lag bug)
+        with sqlite.session_scope() as session:
+            session.add(PaperNavDaily(account_id="default_paper", trade_date=d0, total_equity=500_000.0, cash=500_000.0, market_value=0.0, daily_return=0.0, cum_return=0.0, csi1000_cum_return=0.0, csi300_cum_return=0.0, excess_return_1000=0.0, drawdown=0.0, regime="DEFENSIVE"))
+            session.add(PaperNavDaily(account_id="default_paper", trade_date=d1, total_equity=499_087.33, cash=18_216.33, market_value=480_871.0, daily_return=-0.001825, cum_return=-0.001825, csi1000_cum_return=0.08154, csi300_cum_return=0.041665, excess_return_1000=-0.083365, drawdown=-0.001825, regime="OFFENSIVE"))
+
+        paper_svc = PaperTradingService(duckdb_client=tmp_duck, sqlite_db=sqlite)
+        snap = paper_svc.record_daily_nav("default_paper", regime="OFFENSIVE")
+        hist = {r["trade_date"]: r for r in paper_svc.get_nav_history("default_paper")}
+
+        # d1 must be reconciled from stale +8.154% -> true +13.2536%
+        assert hist["2026-11-30"]["csi1000_nav"] == pytest.approx(6265.01 / 5531.84, abs=1e-4)
+        assert hist["2026-11-30"]["csi300_nav"] == pytest.approx(4114.32 / 3900.55, abs=1e-4)
+        # d2 must reflect true -1.11% drop from d1 (+11.9960% cum vs d0), NOT +4.72% shift!
+        assert snap["csi1000_cum_return"] == pytest.approx(6195.44 / 5531.84 - 1.0, abs=1e-5)
+        assert snap["csi300_cum_return"] == pytest.approx(4082.27 / 3900.55 - 1.0, abs=1e-5)
+        assert hist["2026-12-01"]["csi1000_nav"] < hist["2026-11-30"]["csi1000_nav"]
+    finally:
+        tmp_duck.close()
+        sqlite.close()

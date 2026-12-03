@@ -92,7 +92,7 @@ export interface FactorSummaryItem {
   ic_win_rate: number | null;
   recent_rank_ic_20d: number | null;
   ls_annual_return: number | null;
-  decay_status: 'STABLE' | 'DECAYING' | 'REVERSED' | 'INSUFFICIENT';
+  decay_status: 'STABLE' | 'DECAYING' | 'REVERSED' | 'INSUFFICIENT' | 'NOT_COMPUTED';
   n_periods: number;
   coverage_recent_60d?: number | null;
   data_status: 'OK' | 'PARTIAL_DEGRADED' | 'DEGRADED_MISSING';

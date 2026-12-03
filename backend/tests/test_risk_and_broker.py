@@ -215,3 +215,63 @@ class TestPhase1HardeningRegressions:
             assert any(l["rule_name"] == "ORDER_CANCEL" and l["ts_code"] == "600519.SH" for l in logs)
         finally:
             sqlite.close()
+
+    def test_audit_phase_a_risk_and_halted_cooldown_regressions(self, tmp_path):
+        """Audit Phase A/B: QMT SUBMITTED counts in caps, unheld SELL blocked, assisted overfill blocked, HALTED cooldown recovers."""
+        import json
+        from datetime import timedelta
+
+        from app.core.calendar import today_cn
+
+        sqlite = SQLiteDatabase(tmp_path / "audit_risk.db", initial_cash=1_000_000.0)
+        try:
+            gw = BrokerGateway(sqlite)
+            gw.risk.update_config({"max_orders_per_min": 20})
+
+            # 1) Selling an unheld stock MUST be blocked by NO_POSITION_PRECHECK
+            r_short = gw.submit_order(_make_req(ts_code="600519.SH", side="SELL", qty=100, ref_price=100.0), "PAPER")
+            assert r_short.status == "REJECTED_RISK"
+            assert "NO_POSITION_PRECHECK" in r_short.reject_reason
+
+            # 2) QMT SUBMITTED BUY counts toward 12% single-stock cap
+            gw.update_config({"active_mode": "QMT", "qmt_dry_run": True})
+            q1 = gw.submit_order(_make_req(ts_code="000001.SZ", qty=10_000, ref_price=10.0))
+            assert q1.status == "SUBMITTED"
+            q2 = gw.submit_order(_make_req(ts_code="000001.SZ", qty=5_000, ref_price=10.0))
+            assert q2.status == "REJECTED_RISK"
+            assert "SINGLE_STOCK_CAP" in q2.reject_reason
+
+            # 3) Assisted confirm_manual_fill rejects filled_qty > request_qty and writes RiskAuditLog on valid fill
+            gw.update_config({"active_mode": "ASSISTED"})
+            ast = gw.submit_order(_make_req(ts_code="000002.SZ", qty=1_000, ref_price=10.0))
+            assert ast.status == "PENDING_CONFIRM"
+            with pytest.raises(ValueError, match="超过"):
+                gw.assisted.confirm_manual_fill(ast.order_id, filled_qty=1_500, avg_fill_price=10.0)
+            ok_fill = gw.assisted.confirm_manual_fill(ast.order_id, filled_qty=1_000, avg_fill_price=10.0)
+            assert ok_fill["ok"] is True
+            logs = gw.risk.get_audit_logs()
+            assert any(l["rule_name"] == "ASSISTED_FILL_CONFIRMED" and l["order_id"] == ast.order_id for l in logs)
+
+            # 4) Sticky HALTED in 100% cash at -14% auto-releases to WARNING after 20+ trading-day cooldown (no permanent deadlock!)
+            today = today_cn()
+            with sqlite.session_scope() as s:
+                from app.db.models import PaperPosition
+                s.query(PaperPosition).delete()
+                acct = s.get(PaperAccount, "default_paper")
+                acct.peak_equity = 1_000_000.0
+                acct.cash = 860_000.0
+                acct.total_equity = 860_000.0
+                acct.current_drawdown = -0.14
+                acct.fuse_status = "HALTED"
+                # Before cooldown (5 days ago): MUST stay HALTED
+                acct.fuse_state_json = json.dumps({"halted_since": (today - timedelta(days=5)).isoformat()})
+                gw.paper._recompute_account_equity(s, acct)
+                assert acct.fuse_status == "HALTED"
+                # After cooldown (35 calendar days ago) even STILL at -14% 100% cash: MUST release to WARNING & rebase!
+                acct.fuse_state_json = json.dumps({"halted_since": (today - timedelta(days=35)).isoformat()})
+                gw.paper._recompute_account_equity(s, acct)
+                assert acct.fuse_status == "WARNING"
+                assert acct.peak_equity == pytest.approx(860_000.0)
+                assert acct.current_drawdown == pytest.approx(0.0)
+        finally:
+            sqlite.close()

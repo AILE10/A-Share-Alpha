@@ -262,6 +262,18 @@ class DataSyncService:
             ind = self.get_industry_map()
             if not ind.empty:
                 base = base.drop(columns=["sw_l1_code", "sw_l1_name"]).merge(ind, on="ts_code", how="left")
+        # Always preserve already-persisted Shenwan L1 classifications so daily with_industry=False
+        # incremental refreshes (or transient industry-map failures) NEVER wipe industries to "未分类"!
+        existing_ind = self.db.query_df(
+            "SELECT ts_code, sw_l1_code AS _old_code, sw_l1_name AS _old_name "
+            "FROM stock_basic WHERE sw_l1_name IS NOT NULL AND sw_l1_name != '未分类'"
+        )
+        if not existing_ind.empty:
+            base = base.merge(existing_ind, on="ts_code", how="left")
+            valid_new = base["sw_l1_name"].notna() & (base["sw_l1_name"] != "未分类")
+            base["sw_l1_name"] = base["sw_l1_name"].where(valid_new, base["_old_name"])
+            base["sw_l1_code"] = base["sw_l1_code"].where(valid_new, base["_old_code"])
+            base = base.drop(columns=["_old_code", "_old_name"])
         base["sw_l1_name"] = base["sw_l1_name"].fillna("未分类")
         base["sw_l1_code"] = base["sw_l1_code"].fillna("000000")
         base["updated_at"] = pd.Timestamp.now()
@@ -398,7 +410,7 @@ class DataSyncService:
         if anchor_map is not None:
             hit = anchor_map.get(ts_code)
             if hit is not None:
-                a_dt, a_adj, a_close = hit
+                a_dt, a_adj, a_close = hit[0], hit[1], hit[2]
                 if a_adj > 0:
                     anchor_val = _chain_anchor(a_dt, a_adj, a_close)
         else:
@@ -484,10 +496,9 @@ class DataSyncService:
                 bars["limit_up"] = [x[0] for x in limits]
                 bars["limit_down"] = [x[1] for x in limits]
 
-                # Real float market cap from real daily turnover rate
+                # Real float market cap from real daily turnover rate (causal ffill only — no future bfill!)
                 turn = bars["turnover_rate"].replace(0, np.nan)
-                circ_shares = (bars["volume"] / (turn / 100.0)).replace([np.inf, -np.inf], np.nan)
-                circ_shares = circ_shares.ffill().bfill()
+                circ_shares = (bars["volume"] / (turn / 100.0)).replace([np.inf, -np.inf], np.nan).ffill()
                 bars["circ_mv"] = bars["close"] * circ_shares
 
                 # Strict PIT ASOF merge (trade_date > ann_date -> allow_exact_matches=False)
@@ -495,7 +506,8 @@ class DataSyncService:
                 f = fin[fin["ts_code"] == code].copy()
                 if not f.empty:
                     f["_d"] = pd.to_datetime(f["ann_date"]).astype("datetime64[ns]")
-                    f = f.sort_values("_d").drop_duplicates("_d", keep="last")
+                    sort_cols = ["_d", "end_date"] if "end_date" in f.columns else ["_d"]
+                    f = f.sort_values(sort_cols, kind="mergesort").drop_duplicates("_d", keep="last")
                     left = bars[["trade_date"]].copy()
                     left["_d"] = pd.to_datetime(left["trade_date"]).astype("datetime64[ns]")
                     left["_o"] = np.arange(len(left))
@@ -1092,8 +1104,13 @@ class DataSyncService:
                             elif hit[0] < first_d and hit[2] > 0:
                                 seam_pc = hit[2]
                                 ca_raw = bars.attrs.get("corporate_actions")
-                                if isinstance(ca_raw, pd.DataFrame) and not ca_raw.empty and "ex_date" in ca_raw.columns:
-                                    ex_hits = ca_raw[pd.to_datetime(ca_raw["ex_date"]).dt.date == first_d]
+                                ca_df_seam = (
+                                    ca_raw
+                                    if isinstance(ca_raw, pd.DataFrame)
+                                    else (pd.DataFrame(ca_raw) if isinstance(ca_raw, list) and ca_raw else None)
+                                )
+                                if ca_df_seam is not None and not ca_df_seam.empty and "ex_date" in ca_df_seam.columns:
+                                    ex_hits = ca_df_seam[pd.to_datetime(ca_df_seam["ex_date"]).dt.date == first_d]
                                     if not ex_hits.empty:
                                         sm = float(ex_hits.iloc[-1].get("split_mult") or 1.0)
                                         cd = float(ex_hits.iloc[-1].get("cash_div") or 0.0)
@@ -1112,7 +1129,7 @@ class DataSyncService:
                 bars["limit_down"] = [x[1] for x in limits]
 
                 turn = bars["turnover_rate"].replace(0, np.nan)
-                circ_shares = (bars["volume"] / (turn / 100.0)).replace([np.inf, -np.inf], np.nan).ffill().bfill()
+                circ_shares = (bars["volume"] / (turn / 100.0)).replace([np.inf, -np.inf], np.nan).ffill()
                 bars["circ_mv"] = bars["close"] * circ_shares
 
                 f = fin_by_code.get(code)
@@ -1210,6 +1227,142 @@ class DataSyncService:
         _flush_buffer()
         return report
 
+    # ------------------------------------------------------------------ isolated ETF layer
+    def sync_etf_universe(
+        self,
+        start: date | None = None,
+        end: date | None = None,
+        codes: list[str] | None = None,
+        progress: ProgressFn | None = None,
+    ) -> dict:
+        """Sync isolated core & safe-haven ETFs into `etf_basic` & `etf_daily_bars` (NEVER touches stock tables!)."""
+        from app.core.constants import CORE_ETF_CATALOG, CORE_ETF_META_MAP, is_safe_haven_etf, is_t0_etf
+
+        target_end = end or self._latest_open_trade_date()
+        if start is None:
+            min_stock = self.db.query_scalar("SELECT MIN(trade_date) FROM daily_bars")
+            if min_stock is not None:
+                # 180-day warmup before earliest stock bar so ETF MA60/momentum is ready from day 1 of backtest!
+                target_start = pd.to_datetime(min_stock).date() - timedelta(days=180)
+            else:
+                target_start = date(2019, 1, 1)
+        else:
+            target_start = start
+
+        catalog = (
+            [
+                CORE_ETF_META_MAP.get(
+                    normalize_ts_code(c),
+                    {
+                        "ts_code": normalize_ts_code(c),
+                        "name": normalize_ts_code(c),
+                        "category": "BROAD_EQ",
+                        "is_t0": is_t0_etf(c),
+                        "is_safe_haven": is_safe_haven_etf(c),
+                    },
+                )
+                for c in codes
+            ]
+            if codes
+            else list(CORE_ETF_CATALOG)
+        )
+
+        # Check existing ETF watermarks for fast incremental updates
+        existing_etf = self.db.query_df(
+            "SELECT ts_code, MIN(trade_date) AS min_d, MAX(trade_date) AS max_d FROM etf_daily_bars GROUP BY ts_code"
+        )
+        ex_map: dict[str, tuple[date, date]] = {}
+        if not existing_etf.empty:
+            for _, row in existing_etf.iterrows():
+                ex_map[str(row["ts_code"])] = (
+                    pd.to_datetime(row["min_d"]).date(),
+                    pd.to_datetime(row["max_d"]).date(),
+                )
+
+        basic_rows: list[dict] = []
+        bar_frames: list[pd.DataFrame] = []
+        failed: dict[str, str] = {}
+        synced_count = 0
+        total_rows = 0
+
+        for idx, meta in enumerate(catalog):
+            code = normalize_ts_code(str(meta["ts_code"]))
+            sym, exch = code.split(".")
+            if progress:
+                progress(f"正在同步独立 ETF 数据 ({idx + 1}/{len(catalog)}) {code} {meta['name']}", (idx + 0.2) / max(1, len(catalog)))
+
+            ex = ex_map.get(code)
+            if ex is not None and ex[0] <= target_start + timedelta(days=30):
+                # Incremental tail fetch (15-day overlap for safety)
+                fetch_start = max(target_start, ex[1] - timedelta(days=15))
+            else:
+                fetch_start = target_start
+
+            try:
+                if hasattr(self.primary, "get_etf_daily_bars"):
+                    df = self.primary.get_etf_daily_bars(code, fetch_start, target_end)  # type: ignore[attr-defined]
+                else:
+                    df = pd.DataFrame()
+                if df is not None and not df.empty:
+                    df = df.sort_values("trade_date").reset_index(drop=True)
+                    # Second-layer seam guard: if `hfq` endpoint was temporarily unavailable during an
+                    # incremental tail sync, anchor incoming hfq_open/hfq_close to DuckDB's stored hfq/close ratio!
+                    if ex is not None:
+                        first_in_d = pd.to_datetime(df["trade_date"].iloc[0]).date()
+                        anchor_row = self.db.query_df(
+                            "SELECT trade_date, close, hfq_close FROM etf_daily_bars "
+                            "WHERE ts_code = ? AND trade_date <= ? AND close > 0 AND hfq_close > 0 "
+                            "ORDER BY trade_date DESC LIMIT 1",
+                            [code, first_in_d],
+                        )
+                        if not anchor_row.empty:
+                            stored_ratio = float(anchor_row["hfq_close"].iloc[0]) / float(anchor_row["close"].iloc[0])
+                            in_c0 = float(df["close"].iloc[0])
+                            in_h0 = float(df["hfq_close"].iloc[0])
+                            in_ratio = (in_h0 / in_c0) if (in_c0 > 0 and in_h0 > 0) else 1.0
+                            if stored_ratio > 0 and in_ratio > 0 and abs(in_ratio - stored_ratio) / stored_ratio > 0.05:
+                                # Only rescale when incoming hfq leg was missing/unadjusted (ratio ~1.0 while stored != 1.0)
+                                if not bool(df.attrs.get("hfq_available", True)) or abs(in_ratio - 1.0) < 1e-4:
+                                    scale = stored_ratio / in_ratio
+                                    df["hfq_open"] = df["hfq_open"].astype(float) * scale
+                                    df["hfq_close"] = df["hfq_close"].astype(float) * scale
+                                    df["pct_chg"] = (df["hfq_close"] / df["hfq_close"].shift(1) - 1.0) * 100.0
+                    df.attrs.clear()
+                    bar_frames.append(df)
+                    total_rows += len(df)
+                    synced_count += 1
+                    min_d = min(ex[0], df["trade_date"].min()) if ex is not None else df["trade_date"].min()
+                    basic_rows.append({
+                        "ts_code": code,
+                        "symbol": sym,
+                        "name": str(meta["name"]),
+                        "exchange": exch,
+                        "category": str(meta.get("category", "BROAD_EQ")),
+                        "is_t0": bool(meta.get("is_t0", is_t0_etf(code))),
+                        "is_safe_haven": bool(meta.get("is_safe_haven", is_safe_haven_etf(code))),
+                        "list_date": min_d,
+                        "updated_at": pd.Timestamp.now(),
+                    })
+                else:
+                    failed[code] = "empty etf bars"
+            except Exception as exc:  # noqa: BLE001
+                failed[code] = str(exc)
+                logger.warning("sync ETF %s failed: %s", code, exc)
+
+        if bar_frames:
+            self.db.upsert_df("etf_daily_bars", pd.concat(bar_frames, ignore_index=True))
+        if basic_rows:
+            self.db.upsert_df("etf_basic", pd.DataFrame(basic_rows))
+        if progress:
+            progress(f"ETF 同步完成：{synced_count}/{len(catalog)} 只", 1.0)
+        return {
+            "etfs_requested": len(catalog),
+            "etfs_synced": synced_count,
+            "bar_rows_upserted": total_rows,
+            "date_range": [target_start.isoformat(), target_end.isoformat()],
+            "failed": failed,
+        }
+
     # ------------------------------------------------------------------ intraday snapshot
     def snapshot_top(self, ts_codes: list[str], max_n: int = 100) -> pd.DataFrame:
         """Fetch realtime snapshot ONLY for candidate top-N + holdings to prevent rate limiting."""
@@ -1285,6 +1438,11 @@ class DataSyncService:
         if end < now.date() or after_close:
             _emit("正在同步最新真实主力资金流...", 0.84)
             self.sync_capital_flow_today(ts_codes, trade_date=end, report=report)
+            _emit("正在增量同步独立避险与核心 ETF 日线...", 0.92)
+            try:
+                self.sync_etf_universe(end=end)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Incremental ETF sync skipped (non-fatal): %s", exc)
         return report
 
     def close(self) -> None:

@@ -8,7 +8,7 @@ import {
   SyncOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
-import { aShareColor, api, fmtNum, fmtPct } from '../services/api';
+import { aShareColor, api, fmtNum, fmtPct, isEtfCode } from '../services/api';
 import { ModelVersionItem, WeeklyReviewItem } from '../types/quant';
 import { useAlphaWebSocket } from '../services/ws';
 import { useAsyncTask } from '../hooks/useAsyncTask';
@@ -24,6 +24,8 @@ export const PaperReviewPage: React.FC = () => {
   const [selectedReviewId, setSelectedReviewId] = useState<string>('');
   const [versions, setVersions] = useState<ModelVersionItem[]>([]);
   const [jobs, setJobs] = useState<any[]>([]);
+  const [etfParking, setEtfParking] = useState<any>(null);
+  const [etfSaving, setEtfSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string>('');
   const [retrainMode, setRetrainMode] = useState<string>('v5_hetero');
@@ -32,11 +34,12 @@ export const PaperReviewPage: React.FC = () => {
 
   const loadAll = async () => {
     try {
-      const [acc, revs, vers, jbs] = await Promise.all([
+      const [acc, revs, vers, jbs, ep] = await Promise.all([
         api.getPaperAccount(),
         api.listWeeklyReviews(),
         api.listModelVersions(),
         api.getSchedulerJobs(),
+        api.getPaperEtfParking().catch(() => null),
       ]);
       setAccountState(acc);
       setReviews(revs);
@@ -47,10 +50,25 @@ export const PaperReviewPage: React.FC = () => {
       }
       setVersions(vers);
       setJobs(jbs);
+      if (ep) setEtfParking(ep);
     } catch (e: any) {
       message.error(e?.response?.data?.detail || '加载模拟盘数据失败');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleChangeEtfParkingMode = async (mode: string) => {
+    setEtfSaving(true);
+    try {
+      await api.updatePaperEtfParking(mode);
+      const ep = await api.getPaperEtfParking();
+      setEtfParking(ep);
+      message.success(`模拟盘避险 ETF 闲置现金泊车已切换为：${ep?.mode_label || mode}`);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '切换避险 ETF 泊车模式失败');
+    } finally {
+      setEtfSaving(false);
     }
   };
 
@@ -267,6 +285,136 @@ export const PaperReviewPage: React.FC = () => {
         </div>
       </div>
 
+      {/* Safe-Haven ETF Cash Parking Card (Low-Churn + 2% QDII Premium Guard) */}
+      <div className="quant-card p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-slate-100">
+                避险 ETF 闲置现金泊车（低换手 · 含 2% 跨境溢价风控）
+              </span>
+              <Tag color={etfParking?.etf_parking_mode && etfParking.etf_parking_mode !== 'off' ? 'gold' : 'default'} className="m-0">
+                {etfParking?.etf_parking_mode && etfParking.etf_parking_mode !== 'off'
+                  ? `已启用：${etfParking.mode_label}`
+                  : '当前关闭（纯股票现金口径）'}
+              </Tag>
+              {etfParking?.preview?.as_of_date && (
+                <span className="text-[11px] text-slate-400 num">
+                  隔离 ETF 库最新：{etfParking.preview.as_of_date}
+                </span>
+              )}
+            </div>
+            <div className="text-xs text-slate-400 mt-1">
+              仅在闲置现金 ≥ 20% 时启动泊车（永留 5% 现金垫、调仓死区 ≥ 10%、20 个交易日轮动一次）；次日选股买入缺钱时自动 T+0 优先赎回泊车 ETF；跨境 QDII 溢价 &gt; 2% 或净值缺失自动拦截并切回境内国债/黄金/货币 ETF。
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-slate-400">实盘泊车模式：</span>
+            <Select
+              size="small"
+              style={{ width: 280 }}
+              loading={etfSaving}
+              value={etfParking?.etf_parking_mode || 'off'}
+              onChange={handleChangeEtfParkingMode}
+              options={[
+                { value: 'off', label: '关闭 · 纯股票现金口径 (默认)' },
+                { value: 'money_only', label: '仅货币 ETF 泊车 (511880 银华日利)' },
+                { value: 'domestic_bond_gold', label: '纯境内避险泊车 (国债5/10/30年 + 黄金ETF)' },
+                { value: 'global_safe_haven', label: '全球避险动量泊车 (国债 + 黄金 + 纳指/标普)' },
+              ]}
+            />
+          </div>
+        </div>
+
+        {etfParking?.preview?.synced ? (
+          <Table
+            rowKey="ts_code"
+            size="small"
+            pagination={false}
+            scroll={{ x: 'max-content' }}
+            dataSource={etfParking.preview.items || []}
+            columns={[
+              {
+                title: '代码 / 名称',
+                render: (_: any, r: any) => (
+                  <span className="num">
+                    <b className="text-slate-100">{r.ts_code}</b>{' '}
+                    <span className="text-slate-300">{r.name}</span>
+                    {r.is_t0 && <Tag color="cyan" className="m-0 ml-1.5 text-[10px]">T+0</Tag>}
+                  </span>
+                ),
+              },
+              {
+                title: '类别',
+                dataIndex: 'category',
+                render: (v: string) => <Tag color="geekblue" className="m-0 text-[11px]">{v}</Tag>,
+              },
+              {
+                title: '最新价',
+                dataIndex: 'close',
+                align: 'right' as const,
+                render: (v: number | null) => <span className="num text-slate-100">{v !== null && v !== undefined ? fmtNum(v, 3) : '-'}</span>,
+              },
+              {
+                title: 'MA20 趋势',
+                dataIndex: 'above_ma20',
+                align: 'center' as const,
+                render: (v: boolean) => <Tag color={v ? 'error' : 'default'} className="m-0 text-[11px]">{v ? '站上MA20' : '弱于MA20'}</Tag>,
+              },
+              {
+                title: '近20日涨跌',
+                dataIndex: 'ret_20d',
+                align: 'right' as const,
+                render: (v: number | null) => <span className={`num ${aShareColor(v)}`}>{fmtPct(v)}</span>,
+              },
+              {
+                title: '场内溢价率(QDII风控)',
+                dataIndex: 'premium_pct',
+                align: 'right' as const,
+                render: (v: number | null, r: any) => {
+                  if (!r.is_cross_border) {
+                    return v !== null && v !== undefined ? (
+                      <span className="num text-xs text-slate-400">{fmtPct(v)}</span>
+                    ) : (
+                      <span className="text-xs text-slate-500">境内免检</span>
+                    );
+                  }
+                  if (r.premium_blocked) {
+                    return (
+                      <Tag color="error" className="m-0 num text-[11px]">
+                        {v !== null && v !== undefined ? `${fmtPct(v)} · 超2%拦截` : '净值缺失·拦截'}
+                      </Tag>
+                    );
+                  }
+                  return <Tag color="success" className="m-0 num text-[11px]">{fmtPct(v)} · 正常</Tag>;
+                },
+              },
+              {
+                title: '目标泊车占比',
+                dataIndex: 'target_weight_in_idle',
+                align: 'right' as const,
+                render: (v: number) => (
+                  <span className={`num font-semibold ${v > 0 ? 'text-amber-300' : 'text-slate-500'}`}>
+                    {(v * 100).toFixed(1)}%
+                  </span>
+                ),
+              },
+              {
+                title: '实时判定理由',
+                dataIndex: 'reason',
+                render: (v: string) => <span className="text-xs text-slate-400">{v || '-'}</span>,
+              },
+            ]}
+          />
+        ) : (
+          <Alert
+            type="warning"
+            showIcon
+            message={etfParking?.preview?.note || '独立 ETF 数据库尚未同步，请先在「策略总览仪表盘」点击「同步 ETF 数据」。'}
+          />
+        )}
+      </div>
+
       <div className="quant-card p-4">
         <Tabs
           items={[
@@ -283,11 +431,36 @@ export const PaperReviewPage: React.FC = () => {
                       pagination={false}
                       dataSource={positions}
                       columns={[
-                        { title: '代码/名称', render: (_: any, r: any) => <span className="num font-semibold">{r.ts_code} {r.name}</span> },
+                        {
+                          title: '代码/名称',
+                          render: (_: any, r: any) => (
+                            <span className="num font-semibold">
+                              {r.ts_code} {r.name}
+                              {isEtfCode(r.ts_code) && <Tag color="gold" className="m-0 ml-1.5 text-[10px]">避险ETF·T+0</Tag>}
+                            </span>
+                          ),
+                        },
                         { title: '申万行业', dataIndex: 'sw_l1_name', render: (v: string) => <Tag color="geekblue">{v}</Tag> },
-                        { title: '总股数 / 可卖(T+1)', align: 'right' as const, render: (_: any, r: any) => <span className="num">{r.total_shares} / <b className="text-sky-400">{r.sellable_shares}</b></span> },
-                        { title: '成本 / 现价', align: 'right' as const, render: (_: any, r: any) => <span className="num">{fmtNum(r.avg_cost)} / {fmtNum(r.current_price)}</span> },
-                        { title: '止损位', dataIndex: 'stop_loss_price', align: 'right' as const, render: (v: number) => <span className="num text-emerald-400">¥{fmtNum(v)}</span> },
+                        { title: '总股数 / 可卖(T+1/0)', align: 'right' as const, render: (_: any, r: any) => <span className="num">{r.total_shares} / <b className="text-sky-400">{r.sellable_shares}</b></span> },
+                        {
+                          title: '成本 / 现价',
+                          align: 'right' as const,
+                          render: (_: any, r: any) => {
+                            const d = isEtfCode(r.ts_code) ? 3 : 2;
+                            return <span className="num">{fmtNum(r.avg_cost, d)} / {fmtNum(r.current_price, d)}</span>;
+                          },
+                        },
+                        {
+                          title: '止损位',
+                          dataIndex: 'stop_loss_price',
+                          align: 'right' as const,
+                          render: (v: number, r: any) =>
+                            isEtfCode(r.ts_code) || !v ? (
+                              <Tag color="default" className="m-0 text-[11px]">泊车免止损</Tag>
+                            ) : (
+                              <span className="num text-emerald-400">¥{fmtNum(v)}</span>
+                            ),
+                        },
                         { title: '仓位', dataIndex: 'weight', align: 'right' as const, render: (v: number) => <span className="num">{safeFixed((v ?? 0) * 100, 2)}%</span> },
                         { title: '浮动盈亏', dataIndex: 'unrealized_pnl', align: 'right' as const, render: (v: number, r: any) => <span className={`num font-semibold ${aShareColor(v)}`}>{v >= 0 ? '+' : ''}{fmtNum(v)} ({fmtPct(r.unrealized_pnl_pct)})</span> },
                       ]}
@@ -306,7 +479,7 @@ export const PaperReviewPage: React.FC = () => {
                         { title: '方向', dataIndex: 'side', render: (v: string) => <Tag color={v === 'BUY' ? 'error' : 'success'}>{v}</Tag> },
                         { title: '状态', dataIndex: 'status', render: (v: string) => <Tag color={v === 'FILLED' ? 'cyan' : String(v || '').startsWith('REJECT') ? 'error' : 'gold'}>{v}</Tag> },
                         { title: '委托/成交', align: 'right' as const, render: (_: any, r: any) => <span className="num">{r.request_qty} / {r.filled_qty}</span> },
-                        { title: '成交均价', dataIndex: 'avg_fill_price', align: 'right' as const, render: (v: number) => <span className="num">¥{fmtNum(v)}</span> },
+                        { title: '成交均价', dataIndex: 'avg_fill_price', align: 'right' as const, render: (v: number, r: any) => <span className="num">¥{fmtNum(v, isEtfCode(r.ts_code) ? 3 : 2)}</span> },
                         { title: '费+滑点', align: 'right' as const, render: (_: any, r: any) => <span className="num text-slate-400">¥{fmtNum((r.commission || 0) + (r.stamp_duty || 0) + (r.transfer_fee || 0) + (r.slippage_cost || 0))}</span> },
                         { title: '模式', dataIndex: 'broker_mode', render: (v: string) => <Tag>{v}</Tag> },
                         { title: '说明/拦截原因', render: (_: any, r: any) => <span className="text-xs text-slate-400">{r.reject_reason || r.reason_summary}</span> },

@@ -22,7 +22,14 @@ from dataclasses import dataclass
 
 from app.broker.base import BaseBrokerAdapter, OrderReceipt, OrderRequest
 from app.core.calendar import today_cn
-from app.core.constants import DEFAULT_WARN_EXPOSURE_MULT, LOT_SIZE
+from app.core.constants import (
+    DEFAULT_WARN_EXPOSURE_MULT,
+    LOT_SIZE,
+    is_cross_border_etf,
+    is_etf_code,
+    is_money_etf,
+    is_safe_haven_etf,
+)
 from app.core.logging import get_logger
 from app.db.models import PaperAccount, PaperOrder, PaperPosition, RiskAuditLog, RiskConfig
 from app.db.sqlite_client import SQLiteDatabase, get_sqlite_db
@@ -177,34 +184,101 @@ class RiskMiddleware:
                     session.query(PaperOrder)
                     .filter(
                         PaperOrder.account_id == req.account_id,
-                        PaperOrder.status == "PENDING_CONFIRM",
+                        PaperOrder.status.in_(("PENDING_CONFIRM", "SUBMITTED")),
                         PaperOrder.side == "BUY",
                     )
                     .all()
+                )
+                pending_sells = (
+                    session.query(PaperOrder)
+                    .filter(
+                        PaperOrder.account_id == req.account_id,
+                        PaperOrder.status.in_(("PENDING_CONFIRM", "SUBMITTED")),
+                        PaperOrder.side == "SELL",
+                        PaperOrder.ts_code == req.ts_code,
+                    )
+                    .all()
+                    if req.side == "SELL"
+                    else []
                 )
                 total_equity = max(float(acct.total_equity), float(acct.cash), 1.0)
                 cur_dd = float(acct.current_drawdown)
                 fuse = str(acct.fuse_status)
 
                 # 3) SELL checks (always permitted even under drawdown fuse so exposure can be reduced,
-                #    but still enforces exact T+1 sellable shares when tracked in local positions)
+                #    strictly enforces position existence, T+1 sellable shares & staged pending sells)
                 if req.side == "SELL":
                     pos = pos_map.get(req.ts_code)
-                    if pos is not None and (pos.sellable_shares <= 0 or req.qty > pos.sellable_shares):
+                    staged_sell_qty = sum(int(o.request_qty or 0) for o in pending_sells)
+                    if pos is None or pos.total_shares <= 0:
+                        res = RiskCheckResult(
+                            False, "REJECT", "NO_POSITION_PRECHECK",
+                            f"账户未持有 {req.ts_code}，禁止裸卖空/无持仓卖出",
+                            {"request_qty": req.qty},
+                        )
+                    elif pos.sellable_shares <= 0 or (req.qty + staged_sell_qty) > pos.sellable_shares:
+                        avail_sell = max(0, int(pos.sellable_shares) - staged_sell_qty)
                         res = RiskCheckResult(
                             False, "REJECT", "T_PLUS_1_PRECHECK",
-                            f"{req.ts_code} T+1 可卖股数不足（申报 {req.qty} > 可卖 {pos.sellable_shares} / 总持仓 {pos.total_shares}），禁止卖出",
-                            {"request_qty": req.qty, "total_shares": pos.total_shares, "sellable_shares": pos.sellable_shares},
+                            f"{req.ts_code} T+1 可卖股数不足（申报 {req.qty} + 待成交 {staged_sell_qty} > 可卖 {pos.sellable_shares} / 总持仓 {pos.total_shares}），禁止卖出",
+                            {
+                                "request_qty": req.qty,
+                                "staged_sell_qty": staged_sell_qty,
+                                "available_sellable": avail_sell,
+                                "total_shares": pos.total_shares,
+                                "sellable_shares": pos.sellable_shares,
+                            },
                         )
                     else:
                         res = RiskCheckResult(True, "PASS", "PRE_TRADE_OK", "卖出风控放行", {"side": "SELL"})
-                # 4) Portfolio drawdown circuit breaker (blocks BUY)
-                elif fuse == "HALTED" or cur_dd <= -cfg["drawdown_halt_pct"]:
+                # 4) Portfolio drawdown circuit breaker (blocks stock BUY & non-cash/bond ETF BUY)
+                elif (fuse == "HALTED" or cur_dd <= -cfg["drawdown_halt_pct"]) and not (
+                    is_safe_haven_etf(req.ts_code) and not is_cross_border_etf(req.ts_code)
+                ):
                     res = RiskCheckResult(
                         False, "REJECT", "DRAWDOWN_CIRCUIT_BREAKER",
                         f"组合回撤触发熔断 ({cur_dd:.2%} <= -{cfg['drawdown_halt_pct']:.2%})，禁止新增买入",
                         {"current_drawdown": cur_dd, "halt_threshold": -cfg["drawdown_halt_pct"], "fuse_status": fuse},
                     )
+                elif is_safe_haven_etf(req.ts_code):
+                    # Dedicated Safe-Haven ETF Cash-Parking Caps (never loosens A-share stock 12%/25% redlines!)
+                    order_notional = req.qty * req.ref_price
+                    existing_mv = float(pos_map[req.ts_code].market_value) if req.ts_code in pos_map else 0.0
+                    staged_single_mv = sum(
+                        float(o.request_qty) * float(o.limit_price)
+                        for o in pending_buys
+                        if o.ts_code == req.ts_code
+                    )
+                    proj_single_w = (existing_mv + staged_single_mv + order_notional) / total_equity
+                    etf_single_cap = 0.85 if is_money_etf(req.ts_code) else 0.50
+                    existing_etf_mv = sum(float(p.market_value) for p in positions if is_safe_haven_etf(p.ts_code))
+                    staged_etf_mv = sum(
+                        float(o.request_qty) * float(o.limit_price)
+                        for o in pending_buys
+                        if is_safe_haven_etf(o.ts_code)
+                    )
+                    proj_etf_sleeve_w = (existing_etf_mv + staged_etf_mv + order_notional) / total_equity
+                    if proj_single_w > etf_single_cap + 1e-4:
+                        res = RiskCheckResult(
+                            False, "REJECT", "SAFE_HAVEN_ETF_SINGLE_CAP",
+                            f"避险 ETF {req.ts_code} 买入后占比 {proj_single_w:.2%} 超出上限 {etf_single_cap:.2%}",
+                            {"projected_weight": round(proj_single_w, 4), "limit": etf_single_cap},
+                        )
+                    elif proj_etf_sleeve_w > 0.90 + 1e-4:
+                        res = RiskCheckResult(
+                            False, "REJECT", "SAFE_HAVEN_ETF_SLEEVE_CAP",
+                            f"避险 ETF 泊车总仓位 {proj_etf_sleeve_w:.2%} 超出上限 90.00%",
+                            {"projected_etf_sleeve": round(proj_etf_sleeve_w, 4), "limit": 0.90},
+                        )
+                    else:
+                        res = RiskCheckResult(
+                            True, "PASS", "SAFE_HAVEN_ETF_OK", "避险 ETF 现金泊车前置风控通过",
+                            {
+                                "projected_single_weight": round(proj_single_w, 4),
+                                "projected_etf_sleeve": round(proj_etf_sleeve_w, 4),
+                                "is_safe_haven_etf": True,
+                            },
+                        )
                 else:
                     order_notional = req.qty * req.ref_price
                     in_warn = (fuse == "WARNING") or (cur_dd <= -cfg["drawdown_warn_pct"])

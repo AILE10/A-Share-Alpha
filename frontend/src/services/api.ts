@@ -22,9 +22,12 @@ export const api = {
   refreshRealtimeRegimeAsync: () => http.post('/dashboard/regime/refresh-async').then((r) => r.data),
   getDataStatus: () => http.get('/data/status').then((r) => r.data),
   triggerDataSync: (
-    mode: 'incremental' | 'active_market' | 'sample_60' | 'top100_snapshot' = 'incremental',
+    mode: 'incremental' | 'active_market' | 'sample_60' | 'top100_snapshot' | 'etf_sync' = 'incremental',
     options?: { max_stocks?: number; days?: number; workers?: number; min_amount?: number }
   ) => http.post('/data/sync', { mode, ...(options || {}) }).then((r) => r.data),
+  listSyncedEtfs: () => http.get('/etf/list').then((r) => r.data),
+  getEtfParkingPreview: (mode = 'global_safe_haven') =>
+    http.get('/etf/parking-preview', { params: { mode } }).then((r) => r.data),
   getHealth: () => http.get('/health').then((r) => r.data),
 
   // Factors (V5 42-factor & V3 20-factor libraries, 5/10/20/40d horizons)
@@ -35,10 +38,10 @@ export const api = {
     http.get(`/factors/${encodeURIComponent(name)}/detail`, { params: { horizon } }).then((r) => r.data),
   getFactorCorrelation: (library: 'v3_20' | 'v5_42' = 'v3_20') =>
     http.get('/factors/correlation', { params: { library } }).then((r) => r.data),
-  recomputeFactors: (horizon = 20, includeV5 = true) =>
-    http.post('/factors/compute', { horizon, include_v5: includeV5 }, LONG_TIMEOUT).then((r) => r.data),
-  recomputeFactorsAsync: (horizon = 20, includeV5 = true) =>
-    http.post('/factors/compute-async', { horizon, include_v5: includeV5 }).then((r) => r.data),
+  recomputeFactors: (horizon = 20, includeV5 = true, allHorizons = true) =>
+    http.post('/factors/compute', { horizon, include_v5: includeV5, all_horizons: allHorizons }, LONG_TIMEOUT).then((r) => r.data),
+  recomputeFactorsAsync: (horizon = 20, includeV5 = true, allHorizons = true) =>
+    http.post('/factors/compute-async', { horizon, include_v5: includeV5, all_horizons: allHorizons }).then((r) => r.data),
 
   // Backtest & Optimization
   listBacktestRuns: () => http.get('/backtest/runs').then((r) => r.data),
@@ -66,6 +69,9 @@ export const api = {
   // Paper Trading, Weekly Review & Models
   getPaperAccount: () => http.get('/paper/account').then((r) => r.data),
   getPaperNav: () => http.get('/paper/nav').then((r) => r.data),
+  getPaperEtfParking: () => http.get('/paper/etf-parking').then((r) => r.data),
+  updatePaperEtfParking: (etfParkingMode: string) =>
+    http.put('/paper/etf-parking', { etf_parking_mode: etfParkingMode }).then((r) => r.data),
   triggerPreMarketUnlockAsync: () => http.post('/paper/pre-market-unlock-async').then((r) => r.data),
   triggerIntradayRefresh: () => http.post('/paper/intraday-refresh', null, LONG_TIMEOUT).then((r) => r.data),
   triggerIntradayRefreshAsync: () => http.post('/paper/intraday-refresh-async').then((r) => r.data),
@@ -134,6 +140,13 @@ export const extractErrorMsg = (err: any, fallback: string): string => {
 export const fmtNum = (v: number | null | undefined, digits = 2): string => {
   if (v === null || v === undefined || Number.isNaN(v)) return '-';
   return Number(v).toLocaleString('zh-CN', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+};
+
+/** Detect exchange-traded ETF codes (51/56/58xxxx.SH or 159xxx.SZ) for 3-decimal tick & T+0 display */
+export const isEtfCode = (tsCode: string | null | undefined): boolean => {
+  if (!tsCode) return false;
+  const raw = tsCode.trim().split('.')[0];
+  return raw.length === 6 && /^(51|56|58|159)/.test(raw);
 };
 
 /** Authentic A-share coloring: positive = crimson red (#F43F5E), negative = emerald green (#10B981) */
