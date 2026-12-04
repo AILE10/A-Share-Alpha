@@ -35,9 +35,9 @@ interface RunningJobState {
 
 const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
   {
-    label: '🏆 V5-P10+ 软回撤刹车 (推荐 · 年化20%+ / 回撤<15%)',
+    label: '🏆 V5-P11 (M2) TopTail 2.5× + 软刹车死区 (推荐 · 10年+224%)',
     values: {
-      name: 'Champion V5-P10+ 软回撤刹车版 (42因子+4批错峰+6.5%~12.5%线性软刹车+MA10恢复)',
+      name: 'Champion V5-P11 (M2) 冠军版 (H2040 TopTail 2.5x + 4批错峰 + 软刹车0.15死区)',
       start_date: '',
       end_date: '',
       model_mode: 'v5_hetero',
@@ -61,6 +61,7 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       soft_dd_peak_window: 90,
       soft_dd_rec_ma: 10,
       soft_dd_rec_floor: 0.80,
+      soft_dd_deadband: 0.15,
       slippage_bps: 10,
       cash_yield_rate: 0,
       etf_parking_mode: 'off',
@@ -70,9 +71,9 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
     },
   },
   {
-    label: '🛡️ V5-P10+ 软刹车 + 纯境内国债黄金泊车 (稳健增强)',
+    label: '🛡️ V5-P11 (M2) + 纯境内国债黄金泊车 (10年+240%)',
     values: {
-      name: 'V5-P10+ 软回撤刹车 + 纯境内国债黄金低换手泊车',
+      name: 'V5-P11 (M2) 软刹车 + 纯境内国债黄金低换手泊车',
       start_date: '',
       end_date: '',
       model_mode: 'v5_hetero',
@@ -96,6 +97,7 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       soft_dd_peak_window: 90,
       soft_dd_rec_ma: 10,
       soft_dd_rec_floor: 0.80,
+      soft_dd_deadband: 0.15,
       slippage_bps: 10,
       cash_yield_rate: 0,
       etf_parking_mode: 'domestic_bond_gold',
@@ -105,9 +107,9 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
     },
   },
   {
-    label: '🌐 V5-P10+ 软刹车 + 全球避险ETF泊车 (低换手全天候)',
+    label: '🌐 V5-P11 (M2) + 全球避险ETF泊车 (10年+277% / Calmar 0.89)',
     values: {
-      name: 'V5-P10+ 软回撤刹车 + 全球避险ETF低换手泊车',
+      name: 'V5-P11 (M2) 软刹车 + 全球避险ETF低换手泊车',
       start_date: '',
       end_date: '',
       model_mode: 'v5_hetero',
@@ -131,6 +133,7 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       soft_dd_peak_window: 90,
       soft_dd_rec_ma: 10,
       soft_dd_rec_floor: 0.80,
+      soft_dd_deadband: 0.15,
       slippage_bps: 10,
       cash_yield_rate: 0,
       etf_parking_mode: 'global_safe_haven',
@@ -201,6 +204,7 @@ const PRESETS: Array<{ label: string; values: Record<string, any> }> = [
       soft_dd_peak_window: 90,
       soft_dd_rec_ma: 10,
       soft_dd_rec_floor: 0.80,
+      soft_dd_deadband: 0.15,
       slippage_bps: 10,
       cash_yield_rate: 0.02,
       etf_parking_mode: 'off',
@@ -774,7 +778,7 @@ export const BacktestCenterPage: React.FC = () => {
             layout="vertical"
             size="small"
             initialValues={{
-              name: 'Champion V5-P10+ 软回撤刹车版 (42因子+4批错峰+6.5%~12.5%线性软刹车+MA10恢复)',
+              name: 'Champion V5-P11 (M2) 冠军版 (H2040 TopTail 2.5x + 4批错峰 + 软刹车0.15死区)',
               start_date: '',
               end_date: '',
               model_mode: 'v5_hetero',
@@ -797,6 +801,7 @@ export const BacktestCenterPage: React.FC = () => {
               soft_dd_peak_window: 90,
               soft_dd_rec_ma: 10,
               soft_dd_rec_floor: 0.80,
+              soft_dd_deadband: 0.15,
               rebalance_days: 10,
               min_hold_days: 10,
               deep_exit_rank: 150,
@@ -866,7 +871,7 @@ export const BacktestCenterPage: React.FC = () => {
               <Form.Item name="model_mode" label="选股引擎" className={modelMode === 'v5_hetero' ? 'col-span-3' : 'col-span-2'}>
                 <Select
                   options={[
-                    { value: 'v5_hetero', label: 'V5 42因子异构多周期 (LGB 10/20/40d + Ridge · 推荐)' },
+                    { value: 'v5_hetero', label: 'V5-P11 (M2) 42因子周期对齐 (H2040 TopTail 2.5× + Ridge · 推荐)' },
                     { value: 'regression', label: 'V3 Huber 回归 (20因子10日对照)' },
                     { value: 'lambdarank', label: 'LambdaRank 排序 (对照)' },
                   ]}
@@ -1121,7 +1126,7 @@ export const BacktestCenterPage: React.FC = () => {
               </Form.Item>
               <Form.Item
                 name="enable_soft_dd_brake"
-                label={<Tooltip title="Champion V5-P10+ 连续净值软刹车：相对控制峰回撤 6.5%→12.5% 线性降仓至 15%，站上自身 MA10 快速恢复 80%（专治指数不跌但自身Alpha踩踏，回撤锁 <15%）">净值软刹车</Tooltip>}
+                label={<Tooltip title="Champion V5-P11 (M2) 连续净值软刹车：相对控制峰回撤 6.5%→12.5% 线性降仓至 15%，叠加 0.15 迟滞死区消除微抖换手，站上自身 MA10 快速恢复 80%">净值软刹车</Tooltip>}
                 valuePropName="checked"
                 className="mb-0"
               >

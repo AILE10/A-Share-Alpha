@@ -1,16 +1,18 @@
-"""V5-P10 Heterogeneous Multi-Horizon Staggered Zero-Luck Alpha Engine (`V5_ENS42_Fast`).
+"""V5-P11 (M2) Heterogeneous Multi-Horizon Staggered Zero-Luck Alpha Engine (`V5_ENS42_H2040_TT25`).
 
 Architecture (strictly causal, Guardrail #3 hard-enforced on every single fold):
   * 42-Factor Style-Aware Institutional Library (37 industry+size neutralized + 5 style coordinates)
   * Tradeable `Open[t+1] -> Open[t+1+h]` excess return labels (zero uncatchable overnight gap)
-  * Strict 10-day post-label embargo: `tr_last + h + 1 <= te_first - embargo` (total gap = 21d/31d/51d)
+  * Strict 10-day post-label embargo: `tr_last + h + 1 <= te_first - embargo` (total gap = 31d/51d)
   * 3 Staggered Fold Calendars (shift = 0d / +21d / +42d) with independent seeds -> zero fold-date luck
-  * Heterogeneous 5-Component Blend (`V5_ENS42_Fast`):
-      - 30% LGB42_10d   (h=10, W252, halflife=378, Huber, 3 calendars x 2 seeds)
-      - 30% LGB42_20d   (h=20, W252, halflife=378, Huber, 3 calendars x 2 seeds)
-      - 20% LGB42_40d   (h=40, W756, halflife=504, Huber, 3 calendars x 2 seeds, 3-year cycle memory)
+  * Horizon-Aligned 4-Component Blend (`H2040`, matching ~31d realized holding period, ~25% faster):
+      -  0% LGB42_10d   (dropped by default; configurable via `w_lgb10`)
+      - 40% LGB42_20d   (h=20, W252, halflife=378, Huber + TopTail 2.5x |y|>=0.35, 3 cal x 2 seeds)
+      - 40% LGB42_40d   (h=40, W756, halflife=504, Huber + TopTail 2.5x |y|>=0.35, 3 cal x 2 seeds)
       - 10% Ridge42_20d (h=20, W504, halflife=378, Gaussian-rank L2 Ridge alpha=5000)
       - 10% Ridge42_40d (h=40, W756, halflife=378, Gaussian-rank L2 Ridge alpha=5000)
+  * TopTail mid35 sample weighting (`|y| >= 0.35` on `[-1, +1]` rank target -> outer 65% weighted 2.5x,
+    downweighting noisy middle 35%; strictly skipped for `h < 20` & linear Ridge).
   * Exact additive feature attribution (`predict_with_shap`):
       - LightGBM components: exact per-seed TreeSHAP scaled by cross-sectional prediction std
       - Ridge components: exact linear attribution `(X - X_mean) * coef / pred_std`
@@ -31,7 +33,17 @@ import pandas as pd
 from scipy.stats import norm
 from sklearn.linear_model import Ridge
 
-from app.core.constants import MIN_EMBARGO_DAYS, V5_FEATURE_NAMES
+from app.core.constants import (
+    DEFAULT_V5_TAIL_ABS_Y,
+    DEFAULT_V5_TAIL_WEIGHT_MULT,
+    DEFAULT_V5_W_LGB10,
+    DEFAULT_V5_W_LGB20,
+    DEFAULT_V5_W_LGB40,
+    DEFAULT_V5_W_RIDGE20,
+    DEFAULT_V5_W_RIDGE40,
+    MIN_EMBARGO_DAYS,
+    V5_FEATURE_NAMES,
+)
 from app.core.exceptions import LookAheadBiasError
 from app.core.logging import get_logger
 from app.factors.analyzer import cross_ic
@@ -318,16 +330,36 @@ class V5HeteroConfig:
     max_bin: int = 63
     calendars: tuple[tuple[int, tuple[int, ...]], ...] = V5_STAGGERED_CALENDARS
     prod_seeds: tuple[int, ...] = V5_PROD_SEEDS
-    # V5_ENS42_Fast verified weights (60% Fast 10/20d + 20% Slow 40d + 20% Ridge 20/40d)
-    w_lgb10: float = 0.30
-    w_lgb20: float = 0.30
-    w_lgb40: float = 0.20
-    w_ridge20: float = 0.10
-    w_ridge40: float = 0.10
+    # Champion V5-P11 (M2) horizon-aligned weights (0% LGB10 + 40% LGB20 + 40% LGB40 + 20% Ridge)
+    w_lgb10: float = DEFAULT_V5_W_LGB10
+    w_lgb20: float = DEFAULT_V5_W_LGB20
+    w_lgb40: float = DEFAULT_V5_W_LGB40
+    w_ridge20: float = DEFAULT_V5_W_RIDGE20
+    w_ridge40: float = DEFAULT_V5_W_RIDGE40
+    # Champion V5-P11 (M2) TopTail mid35 sample weighting (strictly for LightGBM horizon >= 20d)
+    tail_weight_mult: float = DEFAULT_V5_TAIL_WEIGHT_MULT
+    tail_abs_y: float = DEFAULT_V5_TAIL_ABS_Y
 
     def __post_init__(self) -> None:
         if int(self.embargo_days) < MIN_EMBARGO_DAYS:
             raise LookAheadBiasError(f"V5 embargo_days ({self.embargo_days}) violates Guardrail #3 (min {MIN_EMBARGO_DAYS})")
+
+
+def _compute_sample_weights(
+    r_tr: np.ndarray,
+    y_tr: np.ndarray,
+    halflife: float,
+    model_type: str,
+    label_horizon: int,
+    cfg: V5HeteroConfig,
+) -> np.ndarray:
+    """Exponential time-decay weights + causal TopTail mid35 weighting for LGB horizon >= 20d."""
+    age = (r_tr.max() - r_tr).astype(np.float32)
+    w_time = np.exp(-np.log(2.0) * age / max(halflife, 60.0))
+    if model_type == "lgbm" and label_horizon >= 20 and float(cfg.tail_weight_mult) > 1.0:
+        tail_mask = np.abs(y_tr) >= float(cfg.tail_abs_y)
+        return np.where(tail_mask, w_time * float(cfg.tail_weight_mult), w_time).astype(np.float32, copy=False)
+    return w_time
 
 
 class V5HeteroScorer:
@@ -402,12 +434,24 @@ class V5HeteroScorer:
         n_dates, n_codes, n_feats = X_all.shape
         total_gap = int(label_horizon) + 1 + int(cfg.embargo_days)
 
-        cfg_sig = repr((
-            "v5_comp_v1", comp_name, model_type, label_horizon, train_window, halflife,
-            cfg.embargo_days, test_window, cfg.num_leaves, cfg.max_depth, cfg.learning_rate,
-            cfg.n_estimators, cfg.min_child_samples, cfg.subsample, cfg.colsample_bytree,
-            cfg.reg_alpha, cfg.reg_lambda, cfg.max_bin, cfg.ridge_alpha, tuple(cfg.feature_names),
-        )).encode("utf-8")
+        use_tail_w = (model_type == "lgbm") and (label_horizon >= 20) and (float(cfg.tail_weight_mult) > 1.0)
+        if use_tail_w:
+            cfg_sig = repr((
+                "v5_comp_v2", comp_name, model_type, label_horizon, train_window, halflife,
+                cfg.embargo_days, test_window, cfg.num_leaves, cfg.max_depth, cfg.learning_rate,
+                cfg.n_estimators, cfg.min_child_samples, cfg.subsample, cfg.colsample_bytree,
+                cfg.reg_alpha, cfg.reg_lambda, cfg.max_bin, cfg.ridge_alpha,
+                round(float(cfg.tail_weight_mult), 6), round(float(cfg.tail_abs_y), 6),
+                tuple(cfg.feature_names),
+            )).encode("utf-8")
+        else:
+            # Keep v1 signature for unaffected components (e.g. Ridge42_20d/40d) so cached folds hit immediately
+            cfg_sig = repr((
+                "v5_comp_v1", comp_name, model_type, label_horizon, train_window, halflife,
+                cfg.embargo_days, test_window, cfg.num_leaves, cfg.max_depth, cfg.learning_rate,
+                cfg.n_estimators, cfg.min_child_samples, cfg.subsample, cfg.colsample_bytree,
+                cfg.reg_alpha, cfg.reg_lambda, cfg.max_bin, cfg.ridge_alpha, tuple(cfg.feature_names),
+            )).encode("utf-8")
 
         cal_preds: list[np.ndarray] = []
         gain_acc = np.zeros(n_feats, dtype=float)
@@ -487,8 +531,7 @@ class V5HeteroScorer:
                     pred_vec = cached["pred"]
                     g_norm = cached["gain_norm"]
                 else:
-                    age = (r_tr.max() - r_tr).astype(np.float32)
-                    w_time = np.exp(-np.log(2.0) * age / max(halflife, 60.0))
+                    w_time = _compute_sample_weights(r_tr, y_tr, halflife, model_type, label_horizon, cfg)
                     if model_type == "ridge":
                         reg = self._fit_ridge_component(X_tr, y_tr, w_time)
                         p_raw = np.asarray(reg.predict(X_te), dtype=np.float64)
@@ -567,12 +610,13 @@ class V5HeteroScorer:
         if len(warm_dates) < 80:
             raise ValueError(f"Too few warmed-up dates ({len(warm_dates)}) for V5 Walk-Forward training")
 
-        # Strictly tradeable Open[t+1] -> Open[t+1+h] labels
-        fwd10 = forward_tradeable_open_excess(panel, eligible, 10)
+        # Strictly tradeable Open[t+1] -> Open[t+1+h] labels (skip fwd10 when w_lgb10 <= 0 for speed)
+        need_10d = float(cfg.w_lgb10) > 1e-12
+        fwd10 = forward_tradeable_open_excess(panel, eligible, 10) if need_10d else None
         fwd20 = forward_tradeable_open_excess(panel, eligible, 20)
         fwd40 = forward_tradeable_open_excess(panel, eligible, 40)
 
-        tv10_u, y10_u = _make_target_matrix(fwd10, dates, codes, valid_feat, gaussian=False)
+        tv10_u, y10_u = _make_target_matrix(fwd10, dates, codes, valid_feat, gaussian=False) if fwd10 is not None else (None, None)
         tv20_u, y20_u = _make_target_matrix(fwd20, dates, codes, valid_feat, gaussian=False)
         tv40_u, y40_u = _make_target_matrix(fwd40, dates, codes, valid_feat, gaussian=False)
         tv20_g, y20_g = _make_target_matrix(fwd20, dates, codes, valid_feat, gaussian=True)
@@ -601,13 +645,15 @@ class V5HeteroScorer:
         if fold_cache_dir is not None:
             fold_cache_dir.mkdir(parents=True, exist_ok=True)
 
-        specs = [
-            ("Ridge42_20d", "ridge", tv20_g, y20_g, 20, w_r20, cfg.fast_halflife, cfg.w_ridge20),
-            ("Ridge42_40d", "ridge", tv40_g, y40_g, 40, w_slow, cfg.fast_halflife, cfg.w_ridge40),
-            ("LGB42_10d", "lgbm", tv10_u, y10_u, 10, w_fast, cfg.fast_halflife, cfg.w_lgb10),
-            ("LGB42_20d", "lgbm", tv20_u, y20_u, 20, w_fast, cfg.fast_halflife, cfg.w_lgb20),
-            ("LGB42_40d", "lgbm", tv40_u, y40_u, 40, w_slow, cfg.slow_halflife, cfg.w_lgb40),
+        all_specs = [
+            ("Ridge42_20d", "ridge", tv20_g, y20_g, 20, w_r20, cfg.fast_halflife, float(cfg.w_ridge20)),
+            ("Ridge42_40d", "ridge", tv40_g, y40_g, 40, w_slow, cfg.fast_halflife, float(cfg.w_ridge40)),
+            ("LGB42_10d", "lgbm", tv10_u, y10_u, 10, w_fast, cfg.fast_halflife, float(cfg.w_lgb10)),
+            ("LGB42_20d", "lgbm", tv20_u, y20_u, 20, w_fast, cfg.fast_halflife, float(cfg.w_lgb20)),
+            ("LGB42_40d", "lgbm", tv40_u, y40_u, 40, w_slow, cfg.slow_halflife, float(cfg.w_lgb40)),
         ]
+        # Skip zero-weight components (e.g. w_lgb10=0.0 in V5-P11 H2040 -> ~25% faster training!)
+        specs = [s for s in all_specs if s[7] > 1e-12 and s[2] is not None and s[3] is not None]
 
         comp_scores: dict[str, pd.DataFrame] = {}
         gain_total = np.zeros(n_feats, dtype=float)
@@ -647,26 +693,26 @@ class V5HeteroScorer:
 
         # Strictly causal 3-pillar heterogeneous blend honoring cfg.w_* (100% identical to V5HeteroEnsembleModel live!)
         # NOTE: Never shadow integer window `w_fast` (used below for cached_prod train_range slicing)!
-        wt_fast = float(cfg.w_lgb10) + float(cfg.w_lgb20)
-        wt_slow = float(cfg.w_lgb40)
-        wt_ridge = float(cfg.w_ridge20) + float(cfg.w_ridge40)
-        lgb_fast = (
-            _zscore_wide(
-                (float(cfg.w_lgb10) / wt_fast) * _zscore_wide(comp_scores["LGB42_10d"])
-                + (float(cfg.w_lgb20) / wt_fast) * _zscore_wide(comp_scores["LGB42_20d"])
-            )
-            if wt_fast > 1e-12
-            else pd.DataFrame(np.nan, index=dates, columns=codes)
-        )
-        ridge_blend = (
-            _zscore_wide(
-                (float(cfg.w_ridge20) / wt_ridge) * _zscore_wide(comp_scores["Ridge42_20d"])
-                + (float(cfg.w_ridge40) / wt_ridge) * _zscore_wide(comp_scores["Ridge42_40d"])
-            )
-            if wt_ridge > 1e-12
-            else pd.DataFrame(np.nan, index=dates, columns=codes)
-        )
-        lgb_slow = _zscore_wide(comp_scores["LGB42_40d"])
+        def _blend_sub_pillar(members: list[tuple[float, str]]) -> tuple[float, pd.DataFrame]:
+            active = [(float(mw), comp_scores[mn]) for mw, mn in members if mw > 1e-12 and mn in comp_scores]
+            if not active:
+                return 0.0, pd.DataFrame(np.nan, index=dates, columns=codes)
+            w_tot = sum(mw for mw, _ in active)
+            if len(active) == 1:
+                return w_tot, _zscore_wide(active[0][1])
+            s_num = np.zeros((n_dates, n_codes), dtype=np.float64)
+            s_den = np.zeros((n_dates, n_codes), dtype=np.float64)
+            for mw, df_m in active:
+                arr_m = _zscore_wide(df_m).to_numpy(dtype=np.float64)
+                ok_m = np.isfinite(arr_m)
+                s_num[ok_m] += (mw / w_tot) * arr_m[ok_m]
+                s_den[ok_m] += (mw / w_tot)
+            mix = np.where(s_den > 1e-9, s_num / np.where(s_den > 1e-9, s_den, 1.0), np.nan)
+            return w_tot, _zscore_wide(pd.DataFrame(mix, index=dates, columns=codes))
+
+        wt_fast, lgb_fast = _blend_sub_pillar([(float(cfg.w_lgb10), "LGB42_10d"), (float(cfg.w_lgb20), "LGB42_20d")])
+        wt_slow, lgb_slow = _blend_sub_pillar([(float(cfg.w_lgb40), "LGB42_40d")])
+        wt_ridge, ridge_blend = _blend_sub_pillar([(float(cfg.w_ridge20), "Ridge42_20d"), (float(cfg.w_ridge40), "Ridge42_40d")])
 
         # Combine causally across available components per row (early OOS rows before 40d W756 warms up smoothly use available pillars!)
         parts = [
@@ -707,13 +753,14 @@ class V5HeteroScorer:
         cached_prod: V5HeteroEnsembleModel | None = None
         if fold_cache_dir is not None:
             hp = hashlib.blake2b(digest_size=16)
-            hp.update(b"v5_prod_v2|")
+            hp.update(b"v5_prod_v3|")
             hp.update(
                 (
                     f"{dates[0].date()}|{dates[-1].date()}|{n_dates}|{n_codes}|{cfg.prod_seeds}|{cfg.n_estimators}|"
                     f"{cfg.embargo_days}|{cfg.fast_train_window}|{cfg.ridge20_train_window}|{cfg.slow_train_window}|"
                     f"{cfg.fast_halflife}|{cfg.slow_halflife}|{cfg.ridge_alpha}|{cfg.num_leaves}|{cfg.learning_rate}|"
-                    f"{cfg.w_lgb10}|{cfg.w_lgb20}|{cfg.w_lgb40}|{cfg.w_ridge20}|{cfg.w_ridge40}|{cfg.feature_names}"
+                    f"{cfg.w_lgb10}|{cfg.w_lgb20}|{cfg.w_lgb40}|{cfg.w_ridge20}|{cfg.w_ridge40}|"
+                    f"{round(float(cfg.tail_weight_mult), 6)}|{round(float(cfg.tail_abs_y), 6)}|{cfg.feature_names}"
                 ).encode("utf-8")
             )
             hp.update(X_all[-min(60, n_dates):].tobytes())
@@ -741,8 +788,7 @@ class V5HeteroScorer:
                     continue
                 if cname == "LGB42_20d" and len(tr_w):
                     latest_train_range = (str(tr_w[0].date()), str(tr_w[-1].date()))
-                age = (rp.max() - rp).astype(np.float32)
-                w_time = np.exp(-np.log(2.0) * age / max(hl, 60.0))
+                w_time = _compute_sample_weights(rp, yp, hl, mtype, h, cfg)
                 if mtype == "ridge":
                     prod_ridge[cname] = (wt, self._fit_ridge_component(Xp, yp, w_time))
                 else:

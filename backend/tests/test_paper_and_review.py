@@ -155,7 +155,13 @@ def test_real_data_recommender_model_rollback_and_weekly_review(tmp_path, real_d
 
         # Persist a real recent CSI1000-aligned BacktestRun snapshot in temp SQLite so WeeklyReviewEngine
         # exercises its primary persisted-benchmark alignment path instead of retraining 4,111 stocks
+        # (include today's date during intraday sessions before 15:30 EOD sync adds today's bar).
+        from datetime import date as _date
+
         recent_dates = [str(d.date()) for d in factor_run.panel.dates[-6:]]
+        today_str = str(_date.today())
+        if recent_dates and recent_dates[-1] < today_str:
+            recent_dates.append(today_str)
         with sqlite.session_scope() as session:
             session.add(
                 BacktestRun(

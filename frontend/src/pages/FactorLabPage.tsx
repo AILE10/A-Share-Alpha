@@ -285,7 +285,7 @@ export const FactorLabPage: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-slate-100 m-0">
-            因子实验室 · {library === 'v5_42' ? 'V5-P10+ 42 因子生产库' : 'V3 四维 20 基础因子'}单因子检验
+            因子实验室 · {library === 'v5_42' ? 'V5-P11 42 因子生产库' : 'V3 四维 20 基础因子'}单因子检验
           </h1>
           <div className="text-xs text-slate-400 mt-0.5">
             中位数填充 → MAD去极值 → 申万行业+对数市值OLS中性化 (+ V5 5维风格坐标) · 点击任意因子行查看 5 分层净值与 IC 时序
@@ -298,7 +298,7 @@ export const FactorLabPage: React.FC = () => {
             onChange={(v) => setLibrary(v)}
             style={{ width: 185 }}
             options={[
-              { value: 'v5_42', label: 'V5-P10+ 42因子库 (生产)' },
+              { value: 'v5_42', label: 'V5-P11 42因子库 (生产)' },
               { value: 'v3_20', label: 'V3 20基础因子 (对照)' },
             ]}
           />

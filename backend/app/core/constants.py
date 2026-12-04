@@ -63,8 +63,16 @@ DEFAULT_TARGET_HOLDINGS = 15               # Champion V5-P10：每批 15 只（4
 DEFAULT_BUFFER_RANK = 35                   # Champion V5-P10：单批内前 35 名缓冲带（降低无效换手）
 DEFAULT_WEIGHT_METHOD = "score_inv_vol"    # Champion V5-P10：Score 确信度 × 逆波动率加权 (exp(0.5*z)/vol20)
 DEFAULT_HOLDING_MODE = "tranche"           # Champion V5-P10：4 批×5日=20日单账户净额错峰轮动（彻底消除日历抽奖）
-DEFAULT_MODEL_MODE = "v5_hetero"           # Champion V5-P10：42 因子异构多周期模型 (LGB 10/20/40d + Ridge 20/40d)
-DEFAULT_REGIME_PROFILE = "v5_floor30"      # Champion V5-P10：G5 熊市 30% 底仓保护 + L3 大盘核心救生艇 (80% / Top-25%)
+DEFAULT_MODEL_MODE = "v5_hetero"           # Champion V5-P11 (M2)：42 因子异构多周期模型 (H2040: LGB 20/40d TopTail 2.5x + Ridge 20/40d)
+DEFAULT_REGIME_PROFILE = "v5_floor30"      # Champion V5：G5 熊市 30% 底仓保护 + L3 大盘核心救生艇 (80% / Top-25%)
+# Champion V5-P11 (M2) 周期对齐集成权重 & 尾部样本加权（严格仅用于 horizon>=20d 的 LGB 模型）
+DEFAULT_V5_W_LGB10 = 0.0                   # 剔除 10 日短噪声模型（对齐 4批×5d 实际 ~31日持有期，训练提速 ~25%）
+DEFAULT_V5_W_LGB20 = 0.40                  # 20 日中短周期 LGB42
+DEFAULT_V5_W_LGB40 = 0.40                  # 40 日慢周期 LGB42 (W756 3年记忆)
+DEFAULT_V5_W_RIDGE20 = 0.10                # 20 日线性 Ridge42 (Gaussian-rank)
+DEFAULT_V5_W_RIDGE40 = 0.10                # 40 日线性 Ridge42 (Gaussian-rank)
+DEFAULT_V5_TAIL_WEIGHT_MULT = 2.5          # TopTail mid35：首尾 32.5% 样本加权 2.5x，弱化中间 35% 平庸噪声
+DEFAULT_V5_TAIL_ABS_Y = 0.35               # [-1, +1] 排序标签 |y| >= 0.35 阈值（对应 pct >= 0.675 或 <= 0.325）
 DEFAULT_N_TRANCHES = 4
 DEFAULT_TRANCHE_STEP_DAYS = 5
 DEFAULT_SCORE_ALPHA = 0.5
@@ -80,7 +88,7 @@ DEFAULT_NON_BULL_BP250_WEIGHT = 0.10       # Legacy V3：非强牛期 250 日 PB
 DEFAULT_DRAWDOWN_WARN_PCT = 0.11           # 组合回撤预警线 -11%（前置风控中间件硬底线不变）
 DEFAULT_DRAWDOWN_HALT_PCT = 0.12           # 组合硬熔断红线 -12%（前置风控中间件永不放宽）
 DEFAULT_WARN_EXPOSURE_MULT = 0.70          # 预警态温和降仓至 70%
-# Champion V5-P10+ 连续净值软回撤刹车（严格因果 · 零未来函数 · 回撤锁 <15% 且年化 >20%）
+# Champion V5-P11 (M2) 连续净值软回撤刹车 + 0.15 迟滞死区（严格因果 · 零未来函数）
 DEFAULT_ENABLE_SOFT_DD_BRAKE = True
 DEFAULT_SOFT_DD_WARN_PCT = 0.065           # 相对控制峰回撤超 6.5% 起线性降档
 DEFAULT_SOFT_DD_HARD_PCT = 0.125           # 回撤达 12.5% 降至防御底仓下限
@@ -88,6 +96,7 @@ DEFAULT_SOFT_DD_FLOOR_MULT = 0.15          # 软刹车最深仓位乘数（保�
 DEFAULT_SOFT_DD_PEAK_WINDOW = 90           # 90 交易日滚动控制峰（0 = 历史最高峰）
 DEFAULT_SOFT_DD_REC_MA = 10                # 净值重新站上自身 MA10×1.003 快速解除压制
 DEFAULT_SOFT_DD_REC_FLOOR = 0.80           # 趋势恢复后的最低恢复仓位档位 (80%)
+DEFAULT_SOFT_DD_DEADBAND = 0.15            # S1 乘数迟滞死区：|Δmult| >= 0.15 才调档（不延迟触底/恢复/归1）
 DEFAULT_DUAL_RESCUE_MIN_MCAP_QUANTILE = 0.75  # Champion V5：二八分化大盘救生艇聚焦全市场前 25% 核心蓝筹
 DEFAULT_NEW_ENTRY_MIN_EXPOSURE = 0.60      # >=60%仓位新开仓不受 add_tol 微调阈值阻挡
 DEFAULT_BLOCK_NEW_ENTRY_BULL_HOLD = True   # Legacy V3：NEUTRAL 75% 高位转弱过渡期仅续持老赢家

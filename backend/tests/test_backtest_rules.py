@@ -1193,3 +1193,91 @@ class TestV5P10ProductionPipeline:
         assert len(m["monthly_returns"]) == 4  # Jan, Feb, Mar, Apr (first month preserved!)
         assert m["monthly_returns"][0]["month"] == "2025-01"
         assert m["sortino_ratio"] > m["sharpe_ratio"]  # Rare mild dip -> true all-N Sortino exceeds Sharpe!
+
+    def test_v5_p11_m2_deadband_sticky_hysteresis_and_replay_parity(self):
+        from app.broker.drawdown_fuse import SoftDrawdownBrakeConfig, compute_soft_dd_brake
+
+        cfg = SoftDrawdownBrakeConfig()
+        assert cfg.deadband == pytest.approx(0.15)
+
+        # 1) Small wobble (dd=-7.0% -> raw_mult ~ 0.929, |0.929 - 1.0| = 0.071 < 0.15) MUST stay sticky at 1.0
+        hist_small = [100.0] * 12 + [93.0]
+        s_small = compute_soft_dd_brake(hist_small, cfg)
+        assert s_small.status == "BRAKE_SOFT"
+        assert s_small.exposure_mult == pytest.approx(1.0)
+
+        # 2) Larger drop (dd=-9.5% -> raw_mult=0.575, |0.575-1.0|=0.425 >= 0.15) updates immediately,
+        #    followed by minor bounce (dd=-9.0% -> raw_mult ~ 0.646, |Δ|=0.071 < 0.15) stays sticky at 0.575
+        hist_step = [100.0] * 12 + [90.5, 91.0]
+        s_mid = compute_soft_dd_brake(hist_step[:-1], cfg)
+        assert s_mid.exposure_mult == pytest.approx(0.575, abs=1e-4)
+        s_sticky = compute_soft_dd_brake(hist_step, cfg)
+        assert s_sticky.exposure_mult == pytest.approx(0.575, abs=1e-4)
+
+        # 3) Floor hit (-12.5% -> 0.15) & full NORMAL recovery (-> 1.0) bypass deadband immediately
+        hist_floor = [100.0] * 12 + [88.2, 87.5]  # 88.2 -> raw ~0.249; 87.5 -> 0.15 (|Δ|=0.099 < 0.15 but floor!)
+        assert compute_soft_dd_brake(hist_floor, cfg).exposure_mult == pytest.approx(0.15, abs=1e-6)
+        hist_norm = [100.0] * 12 + [93.0, 94.0]  # back above -6.5% -> 1.0
+        assert compute_soft_dd_brake(hist_norm, cfg).exposure_mult == pytest.approx(1.0, abs=1e-6)
+
+        # 4) Stateless replay (live recommender) == incremental O(1) stepping (backtest engine) bit-for-bit!
+        seq = (
+            [100.0] * 12
+            + [93.2, 92.8, 91.5, 90.5, 91.1, 90.8, 89.2, 88.4, 87.2, 86.9, 88.0, 89.8, 91.5, 90.2, 89.0, 92.5, 94.2, 96.0]
+            + [93.0, 89.5, 89.9, 90.1, 88.0, 87.0, 87.5, 89.5, 91.0, 95.0]
+        )
+        eff = 1.0
+        for end_i in range(1, len(seq) + 1):
+            prefix = seq[:end_i]
+            inc_step = compute_soft_dd_brake(prefix, cfg, prev_exposure_mult=eff)
+            eff = inc_step.exposure_mult
+            rep_step = compute_soft_dd_brake(prefix, cfg)
+            assert inc_step == rep_step, f"Mismatch at index {end_i}: {inc_step} vs {rep_step}"
+
+    def test_v5_p11_m2_h2040_defaults_and_toptail_weights(self, factor_run):
+        from app.factors.v5_features import build_v5_features
+        from app.ml.v5_ensemble import V5HeteroConfig, V5HeteroScorer, _compute_sample_weights
+
+        cfg = V5HeteroConfig()
+        assert cfg.w_lgb10 == pytest.approx(0.0)
+        assert cfg.w_lgb20 == pytest.approx(0.40)
+        assert cfg.w_lgb40 == pytest.approx(0.40)
+        assert cfg.w_ridge20 == pytest.approx(0.10)
+        assert cfg.w_ridge40 == pytest.approx(0.10)
+        assert cfg.tail_weight_mult == pytest.approx(2.5)
+        assert cfg.tail_abs_y == pytest.approx(0.35)
+
+        r_tr = np.array([10, 10, 10, 10], dtype=np.int64)
+        y_tr = np.array([-0.80, -0.10, 0.20, 0.50], dtype=np.float32)
+        # LGB h=20 & h=40 weight |y| >= 0.35 by 2.5x
+        w_l20 = _compute_sample_weights(r_tr, y_tr, 378.0, "lgbm", 20, cfg)
+        assert np.allclose(w_l20, [2.5, 1.0, 1.0, 2.5])
+        w_l40 = _compute_sample_weights(r_tr, y_tr, 504.0, "lgbm", 40, cfg)
+        assert np.allclose(w_l40, [2.5, 1.0, 1.0, 2.5])
+        # LGB h=10 and Ridge strictly stay unweighted (1.0x)
+        w_l10 = _compute_sample_weights(r_tr, y_tr, 378.0, "lgbm", 10, cfg)
+        assert np.allclose(w_l10, [1.0, 1.0, 1.0, 1.0])
+        w_r20 = _compute_sample_weights(r_tr, y_tr, 378.0, "ridge", 20, cfg)
+        assert np.allclose(w_r20, [1.0, 1.0, 1.0, 1.0])
+
+        # Default H2040 walk-forward skips LGB42_10d entirely and retains LGB20 + LGB40 + Ridge20/40
+        v5_b = build_v5_features(factor_run.panel, factor_run.universe.eligible, std_base=factor_run.std)
+        fast_cfg = V5HeteroConfig(
+            embargo_days=10,
+            fast_train_window=252,
+            ridge20_train_window=252,
+            slow_train_window=252,
+            test_window=252,
+            n_estimators=10,
+            calendars=((0, (7,)),),
+            prod_seeds=(7,),
+        )
+        ml = V5HeteroScorer(fast_cfg).run_walk_forward(
+            panel=factor_run.panel,
+            features_42=v5_b.features_42,
+            eligible=factor_run.universe.eligible,
+            adaptive=True,
+        )
+        assert "LGB42_10d" not in ml.latest_booster.lgb_components
+        assert set(ml.latest_booster.lgb_components.keys()) == {"LGB42_20d", "LGB42_40d"}
+        assert set(ml.latest_booster.ridge_components.keys()) == {"Ridge42_20d", "Ridge42_40d"}

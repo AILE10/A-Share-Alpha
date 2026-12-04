@@ -579,7 +579,7 @@ export const PaperReviewPage: React.FC = () => {
                 <div className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded bg-[#0F1624] border border-slate-800">
                     <div className="text-xs text-slate-300">
-                      一键滚动重训默认严格执行 <b>V5-P10 42 因子异构多周期 (LGB 10/20/40d + Ridge · 10 日标签后隔离 · 3 错峰日历)</b> 并落盘新版本快照，支持随时无损回滚至任意历史版本。
+                      一键滚动重训默认严格执行 <b>V5-P11 (M2) 42 因子周期对齐异构 (H2040: LGB 20/40d TopTail 2.5× + Ridge · 10 日标签后隔离 · 3 错峰日历)</b> 并落盘新版本快照，支持随时无损回滚至任意历史版本。
                     </div>
                     <div className="flex items-center gap-2">
                       <Select
@@ -604,7 +604,7 @@ export const PaperReviewPage: React.FC = () => {
                             api.retrainModelAsync(
                               retrainMode,
                               retrainMode === 'v5_hetero'
-                                ? '工作台一键滚动重训 (V5-P10 42因子异构 · 10日严格隔离)'
+                                ? '工作台一键滚动重训 (V5-P11 M2: H2040 TopTail 2.5x · 10日严格隔离)'
                                 : `工作台一键滚动重训 (${retrainMode} · 6-Seed Bagging)`
                             )
                           )

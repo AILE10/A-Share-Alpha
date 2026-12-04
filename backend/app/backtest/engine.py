@@ -58,6 +58,7 @@ from app.core.constants import (
     DEFAULT_REBALANCE_DAYS,
     DEFAULT_SCORE_ALPHA,
     DEFAULT_SLIPPAGE_BPS,
+    DEFAULT_SOFT_DD_DEADBAND,
     DEFAULT_SOFT_DD_FLOOR_MULT,
     DEFAULT_SOFT_DD_HARD_PCT,
     DEFAULT_SOFT_DD_PEAK_WINDOW,
@@ -125,13 +126,14 @@ class BacktestConfig:
     min_mcap_yi: float = DEFAULT_MIN_MCAP_YI          # 可选硬性总市值底线（亿元；0=不限，可设 30/50）
     equity_budget_scale: float = DEFAULT_EQUITY_BUDGET_SCALE  # 权益预算比例（1.0=进取满攻，0.85=稳健均衡）
     enable_rescue_l3: bool = True                     # 二八分化期启用 L3 红利质量趋势救生艇
-    enable_soft_dd_brake: bool = DEFAULT_ENABLE_SOFT_DD_BRAKE   # Champion V5-P10+：连续净值软回撤刹车（零未来函数）
+    enable_soft_dd_brake: bool = DEFAULT_ENABLE_SOFT_DD_BRAKE   # Champion V5-P11 (M2)：连续净值软回撤刹车（零未来函数）
     soft_dd_warn_pct: float = DEFAULT_SOFT_DD_WARN_PCT          # 相对控制峰回撤超 6.5% 起线性降档
     soft_dd_hard_pct: float = DEFAULT_SOFT_DD_HARD_PCT          # 回撤达 12.5% 降至防御底仓下限
     soft_dd_floor_mult: float = DEFAULT_SOFT_DD_FLOOR_MULT      # 软刹车最深仓位乘数 (15%)
     soft_dd_peak_window: int = DEFAULT_SOFT_DD_PEAK_WINDOW      # 90 交易日滚动峰（0 = 历史最高峰）
     soft_dd_rec_ma: int = DEFAULT_SOFT_DD_REC_MA                # 净值站上自身 MA10×1.003 快速解除压制
     soft_dd_rec_floor: float = DEFAULT_SOFT_DD_REC_FLOOR        # 趋势恢复后的最低恢复仓位档位 (80%)
+    soft_dd_deadband: float = DEFAULT_SOFT_DD_DEADBAND          # S1 乘数迟滞死区 (0.15)：消除线性区微抖换手
     tranche_exp_change_tol: float = 0.05
     tranche_trim_tol: float = 0.015
     tranche_add_tol: float = 0.015
@@ -1144,7 +1146,9 @@ class AShareBacktestEngine:
             peak_window=int(cfg.soft_dd_peak_window),
             rec_ma=int(cfg.soft_dd_rec_ma),
             rec_floor=float(cfg.soft_dd_rec_floor),
+            deadband=float(cfg.soft_dd_deadband),
         )
+        eff_dd_mult = 1.0
         equity_hist: list[float] = []
 
         nav_records: list[dict] = []
@@ -1341,7 +1345,8 @@ class AShareBacktestEngine:
             reg_label = reg_labels_arr[day_idx]
             style_mode = reg_style_arr[day_idx]
             base_exp = float(reg_exp_arr[day_idx])
-            dd_step = compute_soft_dd_brake(equity_hist, soft_dd_cfg)
+            dd_step = compute_soft_dd_brake(equity_hist, soft_dd_cfg, prev_exposure_mult=eff_dd_mult)
+            eff_dd_mult = float(dd_step.exposure_mult)
             target_exp = float(np.clip(base_exp * dd_step.exposure_mult, 0.0, 0.98))
             min_mq = float(reg_mcap_q_arr[day_idx])
 
@@ -1539,6 +1544,7 @@ class AShareBacktestEngine:
         metrics["soft_dd_hard_pct"] = float(cfg.soft_dd_hard_pct)
         metrics["soft_dd_floor_mult"] = float(cfg.soft_dd_floor_mult)
         metrics["soft_dd_peak_window"] = int(cfg.soft_dd_peak_window)
+        metrics["soft_dd_deadband"] = float(cfg.soft_dd_deadband)
         metrics["cash_yield_rate"] = float(cfg.cash_yield_rate)
         metrics["total_cash_interest"] = round(float(total_cash_interest), 2)
 

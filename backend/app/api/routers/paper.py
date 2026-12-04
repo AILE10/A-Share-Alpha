@@ -24,7 +24,7 @@ router = APIRouter(tags=["Paper Trading, Review & Models"])
 
 class RetrainRequest(BaseModel):
     model_type: Literal["v5_hetero", "regression", "lambdarank"] = "v5_hetero"
-    notes: str = "工作台一键滚动重训 (V5-P10 42因子异构 · 10日严格隔离 · 3错峰日历)"
+    notes: str = "工作台一键滚动重训 (V5-P11 M2: H2040 TopTail 2.5x · 10日严格隔离 · 3错峰日历)"
 
 
 class RebalanceRequest(BaseModel):

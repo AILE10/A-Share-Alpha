@@ -103,7 +103,7 @@ class RecommendationEngine:
             self.registry.retrain_and_register(
                 codes=codes,
                 model_type="v5_hetero",
-                notes="首次初始化训练快照 (V5-P10 42因子异构多周期 · 10日严格隔离)",
+                notes="首次初始化训练快照 (V5-P11 M2: H2040 TopTail 2.5x · 10日严格隔离)",
                 duckdb_client=self.db,
             )
             return self.registry.load_active_booster()
@@ -627,7 +627,7 @@ class RecommendationEngine:
                 target_weights = {}
 
             selected = sorted(target_weights.keys(), key=lambda c: (-target_weights[c], rank_map.get(c, 9999)))
-            mode_tag = "L3红利质量趋势大盘救生艇" if live_style_mode == "LARGE_CAP_RESCUE" else "V5-P10 42因子异构·4批错峰"
+            mode_tag = "L3红利质量趋势大盘救生艇" if live_style_mode == "LARGE_CAP_RESCUE" else "V5-P11(M2) H2040 TopTail·4批错峰"
             for c in selected:
                 rk = rank_map.get(c, 0)
                 vp_val = float(v20_pct_row.get(c, np.nan)) if c in v20_pct_row.index else np.nan

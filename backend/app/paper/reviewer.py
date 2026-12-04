@@ -147,7 +147,7 @@ class WeeklyReviewEngine:
                 _emit("未命中同期已持久化回测，正在通过二级缓存计算近期理论基准...", 0.48)
                 svc = AlphaStrategyService(self.db)
                 bundle = svc.run_full_pipeline(
-                    lgbm_config=None,  # Default V5-P10 config aligns 100% with warm research cache!
+                    lgbm_config=None,  # Default V5-P11 (M2) config aligns 100% with warm research cache!
                     bt_config=BacktestConfig(),
                     include_ew_compare=False,
                     include_heatmap=False,

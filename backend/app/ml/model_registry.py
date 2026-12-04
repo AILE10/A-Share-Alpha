@@ -168,7 +168,7 @@ class ModelRegistry:
         codes: list[str] | None = None,
         model_type: str = "v5_hetero",
         feature_names: list[str] | None = None,
-        notes: str = "一键滚动重训 (V5-P10 42因子异构多周期)",
+        notes: str = "一键滚动重训 (V5-P11 M2: H2040 TopTail 2.5x + Ridge)",
         duckdb_client: DuckDBClient | None = None,
         label_horizon: int = 10,
         ensemble_seeds: tuple[int, ...] = DEFAULT_ENSEMBLE_SEEDS,

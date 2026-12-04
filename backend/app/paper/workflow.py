@@ -55,7 +55,7 @@ WORKFLOW_STEP_SPECS: list[dict] = [
         "order": 3,
         "schedule_label": "14:40",
         "title": "14:40 选股与调仓",
-        "short_desc": "重算 V5-P10 42因子异构与4批错峰清单，经前置风控校验后先卖后买",
+        "short_desc": "重算 V5-P11 (M2) 42因子异构与4批错峰清单，经前置风控校验后先卖后买",
         "action_kind": "paper_rebalance",
         "action_label": "立即调仓",
         "frequency": "DAILY",

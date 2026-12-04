@@ -25,6 +25,7 @@ from app.core.constants import (
     DEFAULT_DRAWDOWN_HALT_PCT,
     DEFAULT_DRAWDOWN_WARN_PCT,
     DEFAULT_ENABLE_SOFT_DD_BRAKE,
+    DEFAULT_SOFT_DD_DEADBAND,
     DEFAULT_SOFT_DD_FLOOR_MULT,
     DEFAULT_SOFT_DD_HARD_PCT,
     DEFAULT_SOFT_DD_PEAK_WINDOW,
@@ -37,7 +38,7 @@ from app.core.constants import (
 
 @dataclass
 class SoftDrawdownBrakeConfig:
-    """Strictly causal progressive drawdown throttle with fast equity-MA recovery.
+    """Strictly causal progressive drawdown throttle with fast equity-MA recovery & sticky deadband.
 
     Shared identically by AShareBacktestEngine._run_tranche() and live RecommendationEngine
     so backtest and 14:40 paper trading stay 100% aligned with zero look-ahead.
@@ -50,6 +51,7 @@ class SoftDrawdownBrakeConfig:
     peak_window: int = DEFAULT_SOFT_DD_PEAK_WINDOW    # 90 trading days (0 = all-time peak)
     rec_ma: int = DEFAULT_SOFT_DD_REC_MA              # Reclaim equity MA10*1.003 -> fast trend recovery
     rec_floor: float = DEFAULT_SOFT_DD_REC_FLOOR      # Minimum exposure multiplier once above MA10
+    deadband: float = DEFAULT_SOFT_DD_DEADBAND        # 0.15: suppress small multiplier noise wobbles
 
 
 @dataclass
@@ -61,22 +63,23 @@ class SoftDrawdownBrakeStep:
     recovered_by_ma: bool = False
 
 
-def compute_soft_dd_brake(
+def _compute_soft_dd_brake_raw(
     equity_history: Sequence[float],
-    cfg: SoftDrawdownBrakeConfig | None = None,
+    c: SoftDrawdownBrakeConfig,
+    end_len: int | None = None,
 ) -> SoftDrawdownBrakeStep:
-    """Evaluate strictly causal soft drawdown brake using ONLY equity_history up to day t close."""
-    c = cfg or SoftDrawdownBrakeConfig()
-    if not equity_history:
+    """Single-point raw soft drawdown brake before deadband hysteresis (uses strictly equity_history[:end_len])."""
+    n = len(equity_history) if end_len is None else end_len
+    if n <= 0:
         return SoftDrawdownBrakeStep("NORMAL", 0.0, 0.0, 1.0, False)
-    cur = max(float(equity_history[-1]), 1.0)
-    if (not c.enabled) or len(equity_history) < 10:
-        pk = max(float(x) for x in equity_history)
+    cur = max(float(equity_history[n - 1]), 1.0)
+    if (not c.enabled) or n < 10:
+        pk = max(float(equity_history[i]) for i in range(n))
         dd = cur / max(pk, 1.0) - 1.0
         return SoftDrawdownBrakeStep("NORMAL", pk, dd, 1.0, False)
 
-    pk_slice = equity_history[-c.peak_window :] if c.peak_window > 0 else equity_history
-    ctrl_peak = max(max(float(x) for x in pk_slice), cur)
+    pk_start = max(0, n - c.peak_window) if c.peak_window > 0 else 0
+    ctrl_peak = max(max(float(equity_history[i]) for i in range(pk_start, n)), cur)
     ctrl_dd = cur / max(ctrl_peak, 1.0) - 1.0
 
     if ctrl_dd > -c.warn_pct:
@@ -87,8 +90,8 @@ def compute_soft_dd_brake(
     mult = 1.0 - frac * (1.0 - float(c.floor_mult))
 
     recovered_by_ma = False
-    if c.rec_ma > 0 and len(equity_history) >= c.rec_ma:
-        eq_ma = sum(float(x) for x in equity_history[-c.rec_ma :]) / float(c.rec_ma)
+    if c.rec_ma > 0 and n >= c.rec_ma:
+        eq_ma = sum(float(equity_history[i]) for i in range(n - c.rec_ma, n)) / float(c.rec_ma)
         if cur > eq_ma * 1.003:
             mult = max(mult, float(c.rec_floor))
             recovered_by_ma = True
@@ -107,6 +110,66 @@ def compute_soft_dd_brake(
         exposure_mult=round(float(min(1.0, max(0.0, mult))), 6),
         recovered_by_ma=recovered_by_ma,
     )
+
+
+def _apply_soft_dd_deadband(
+    raw_step: SoftDrawdownBrakeStep,
+    prev_mult: float,
+    c: SoftDrawdownBrakeConfig,
+) -> SoftDrawdownBrakeStep:
+    """Apply Champion V5-P11 (S1) causal multiplier deadband without delaying floor hits or MA10/full recovery."""
+    db = float(c.deadband)
+    if db <= 0.0:
+        return raw_step
+    raw_m = float(raw_step.exposure_mult)
+    if (
+        abs(raw_m - prev_mult) >= db
+        or raw_m >= 0.999
+        or raw_m <= float(c.floor_mult) + 1e-4
+        or (raw_step.recovered_by_ma and prev_mult < float(c.rec_floor) - 0.05)
+    ):
+        eff = raw_m
+    else:
+        eff = float(min(1.0, max(0.0, prev_mult)))
+    return SoftDrawdownBrakeStep(
+        status=raw_step.status,
+        control_peak=raw_step.control_peak,
+        control_drawdown=raw_step.control_drawdown,
+        exposure_mult=round(eff, 6),
+        recovered_by_ma=raw_step.recovered_by_ma,
+    )
+
+
+def compute_soft_dd_brake(
+    equity_history: Sequence[float],
+    cfg: SoftDrawdownBrakeConfig | None = None,
+    *,
+    prev_exposure_mult: float | None = None,
+) -> SoftDrawdownBrakeStep:
+    """Evaluate strictly causal soft drawdown brake using ONLY equity_history up to day t close.
+
+    - Pass `prev_exposure_mult` inside incremental daily backtest loops for O(1) stepping.
+    - Omit `prev_exposure_mult` (`None`, e.g. live 14:40 recommender) to replay the causal deadband
+      deterministically across `equity_history`, guaranteeing 100% bit-for-bit backtest/live parity
+      with zero extra persisted state.
+    """
+    c = cfg or SoftDrawdownBrakeConfig()
+    n = len(equity_history)
+    if n == 0 or (not c.enabled) or n < 10 or float(c.deadband) <= 0.0:
+        return _compute_soft_dd_brake_raw(equity_history, c)
+
+    if prev_exposure_mult is not None:
+        raw_last = _compute_soft_dd_brake_raw(equity_history, c)
+        return _apply_soft_dd_deadband(raw_last, float(prev_exposure_mult), c)
+
+    # Stateless causal replay from prefix length 10..n (all prefixes <10 have eff_mult = 1.0)
+    eff = 1.0
+    step = SoftDrawdownBrakeStep("NORMAL", 0.0, 0.0, 1.0, False)
+    for k in range(10, n + 1):
+        raw_k = _compute_soft_dd_brake_raw(equity_history, c, end_len=k)
+        step = _apply_soft_dd_deadband(raw_k, eff, c)
+        eff = step.exposure_mult
+    return step
 
 
 @dataclass

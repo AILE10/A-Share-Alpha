@@ -339,7 +339,7 @@ export const DashboardPage: React.FC = () => {
           <h1 className="text-xl font-bold text-slate-100 m-0">策略总览与大盘状态仪表盘</h1>
           <div className="text-xs text-slate-400 mt-0.5 flex flex-wrap items-center gap-2">
             <span>
-              默认策略（Champion V5-P10+ 软回撤刹车版）：42 因子异构多周期 (LGB 10/20/40d + Ridge) + 4 批 20 日错峰净额轮动 + 6.5%~12.5% 净值软回撤刹车/MA10 恢复 + 高波 25% 过滤 + Score×逆波 + G5 熊市 30% / L3 救生艇 · DuckDB 完整日线 {dataStatus?.stocks_synced ?? 0} 只真股 ({dataStatus?.date_range?.[0]} ~ {dataStatus?.date_range?.[1]})
+              默认策略（Champion V5-P11 M2 冠军版）：42 因子异构周期对齐 (H2040: LGB 20/40d TopTail 2.5× + Ridge) + 4 批 20 日错峰净额轮动 + 6.5%~12.5% 净值软刹车/0.15 死区/MA10 恢复 + 高波 25% 过滤 + Score×逆波 + G5 熊市 30% / L3 救生艇 · DuckDB 完整日线 {dataStatus?.stocks_synced ?? 0} 只真股 ({dataStatus?.date_range?.[0]} ~ {dataStatus?.date_range?.[1]})
             </span>
             <Tag color={dataStatus?.etf_synced > 0 ? 'gold' : 'default'} className="m-0 text-[11px]">
               独立 ETF: {dataStatus?.etf_synced ?? 0} 只

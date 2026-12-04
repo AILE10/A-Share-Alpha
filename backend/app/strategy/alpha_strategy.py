@@ -497,6 +497,7 @@ class AlphaStrategyService:
                 v5_cfg.prod_seeds,
                 v5_cfg.ridge_alpha,
                 (v5_cfg.w_lgb10, v5_cfg.w_lgb20, v5_cfg.w_lgb40, v5_cfg.w_ridge20, v5_cfg.w_ridge40),
+                (round(float(v5_cfg.tail_weight_mult), 6), round(float(v5_cfg.tail_abs_y), 6)),
             )
         else:
             ml_key = (
